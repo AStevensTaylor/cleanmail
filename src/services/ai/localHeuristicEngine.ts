@@ -693,10 +693,20 @@ export function findCrossEmailMagicCues(
     }
   }
 
-  // Also match specific confirmation/booking/code requests
-  const asksConfirmation = /\b(confirmation|booking ref|reference|code|pnr)\b/i.test(
-    cleanText
-  );
+  // Skip cross-email suggestions for transactional OTP / login verification alerts
+  const isOtpAlert =
+    /\b(verification\s*code|login\s*code|security\s*code|one-?time\s*(?:code|passcode|password)|2fa\s*code)\b/i.test(
+      cleanText
+    );
+  if (isOtpAlert && triggeredTypes.size === 0) {
+    return [];
+  }
+
+  // Match explicit booking/confirmation reference requests without falsely matching generic "code"
+  const asksConfirmation =
+    /\b(confirmation\s*(?:code|number|#)|booking\s*(?:ref(?:erence)?|code|number)|record\s*locator|pnr)\b/i.test(
+      cleanText
+    );
 
   if (triggeredTypes.size === 0 && !asksConfirmation) {
     return [];
@@ -708,7 +718,7 @@ export function findCrossEmailMagicCues(
       .filter((w) => w.length >= 3)
   );
 
-  const suggestions: MagicCueSuggestion[] = [];
+  const candidates: MagicCueSuggestion[] = [];
   const seenCueIds = new Set<string>();
 
   for (const thread of allThreads) {
@@ -724,7 +734,7 @@ export function findCrossEmailMagicCues(
       const confMatched = asksConfirmation && Boolean(cue.confirmationCode);
       if (!typeMatched && !confMatched) continue;
 
-      // Skip OTP codes unless the user explicitly asks for something non-sensitive? Actually never auto-suggest OTPs in replies!
+      // Never auto-suggest OTP codes in replies
       if (cue.type === 'otp') continue;
 
       let overlap = 0;
@@ -734,7 +744,7 @@ export function findCrossEmailMagicCues(
 
       const confidence = Math.min(0.99, 0.72 + overlap * 0.08 + (typeMatched ? 0.1 : 0));
       seenCueIds.add(cue.id);
-      suggestions.push({
+      candidates.push({
         id: `sug_${cue.id}`,
         entity: cue,
         reason: `From ${cue.sourceSender} · ${triggeredTypes.get(cue.type) ?? 'Matching confirmation'}`,
@@ -744,9 +754,22 @@ export function findCrossEmailMagicCues(
     }
   }
 
-  return suggestions
-    .sort((a, b) => b.confidence - a.confidence || b.entity.extractedAt - a.entity.extractedAt)
-    .slice(0, 4);
+  const sorted = candidates.sort(
+    (a, b) =>
+      b.confidence - a.confidence || b.entity.extractedAt - a.entity.extractedAt
+  );
+  const deduped: MagicCueSuggestion[] = [];
+  const seenCodeKeys = new Set<string>();
+  for (const item of sorted) {
+    const code = item.entity.confirmationCode?.trim().toLowerCase();
+    const codeKey = code ? `${item.entity.type}:${code}` : null;
+    if (codeKey && seenCodeKeys.has(codeKey)) continue;
+    if (codeKey) seenCodeKeys.add(codeKey);
+    deduped.push(item);
+    if (deduped.length >= 4) break;
+  }
+
+  return deduped;
 }
 
 export function generateSmartRepliesLocally(

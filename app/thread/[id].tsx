@@ -116,6 +116,14 @@ export default function ThreadDetailScreen() {
     [threads]
   );
 
+  const threadCues = React.useMemo(
+    () =>
+      thread
+        ? thread.magicCues.filter((c) => c.sourceThreadId === thread.id)
+        : [],
+    [thread]
+  );
+
   const crossEmailSuggestions = React.useMemo(() => {
     if (!thread || !settings.magicCueEnabled) return [];
     const latest = threadMessages[threadMessages.length - 1];
@@ -447,11 +455,11 @@ export default function ThreadDetailScreen() {
           onRegenerate={() => void summarizeThread(thread.id, true)}
         />
 
-        {/* Magic Cue Card (Extracted + Cross-Email Contextual Suggestions) */}
+        {/* Magic Cue Card (Extracted from this conversation) */}
         {settings.magicCueEnabled && (
           <MagicCueCard
-            extractedCues={thread.magicCues}
-            crossEmailSuggestions={crossEmailSuggestions}
+            extractedCues={threadCues}
+            crossEmailSuggestions={[]}
             onInsertReplyText={(text) => openReply('reply', text)}
             onOpenSourceThread={(sourceId) =>
               router.push(`/thread/${sourceId}`)

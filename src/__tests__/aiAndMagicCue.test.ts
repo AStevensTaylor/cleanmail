@@ -114,4 +114,76 @@ describe('on-device AI & Magic Cue engine', () => {
     expect(friendly).toContain('Hi there!');
     expect(friendly).toContain('Thanks so much!');
   });
+
+  it('does not pull package or travel cues into verification code emails and deduplicates duplicate tracking numbers', () => {
+    const pixivMsg = {
+      ...seed.messages['msg_otp_1'],
+      id: 'msg_pixiv_otp',
+      threadId: 'thr_pixiv_otp',
+      from: { name: 'pixiv', email: 'no-reply@accounts.pixiv.net' },
+      subject: '[pixiv] Enter this verification code to log in',
+      bodyText:
+        'A verification code was requested for pixiv login. Enter this verification code 713155 to log in.',
+    };
+
+    const pixivCues = extractMagicCuesLocally(pixivMsg);
+    expect(pixivCues.some((c) => c.type === 'otp' && c.copyValue === '713155')).toBe(
+      true
+    );
+
+    const royalMailOlderMsg = {
+      ...seed.messages['msg_fedex_1'],
+      id: 'msg_rm_1',
+      threadId: 'thr_rm_1',
+      date: now - 10_000,
+      from: { name: 'Travelling Man UK', email: 'dispatch@travellingman.com' },
+      subject: 'Your order is out for delivery',
+      bodyText:
+        'Royal Mail tracking number: FP149460742GB is out for delivery today.',
+    };
+    const royalMailNewerMsg = {
+      ...seed.messages['msg_fedex_1'],
+      id: 'msg_rm_2',
+      threadId: 'thr_rm_2',
+      date: now,
+      from: { name: 'Travelling Man UK', email: 'dispatch@travellingman.com' },
+      subject: 'Your order was delivered',
+      bodyText: 'Royal Mail tracking number: FP149460742GB has been delivered.',
+    };
+
+    const basePkgThread = seed.threads[seed.messages['msg_fedex_1'].threadId];
+    const threadsWithPackages = [
+      ...allThreads,
+      {
+        ...basePkgThread,
+        id: 'thr_rm_1',
+        magicCues: extractMagicCuesLocally(royalMailOlderMsg),
+      },
+      {
+        ...basePkgThread,
+        id: 'thr_rm_2',
+        magicCues: extractMagicCuesLocally(royalMailNewerMsg),
+      },
+    ];
+
+    // Verification code email must not trigger unrelated package/flight suggestions
+    const otpCrossSuggestions = findCrossEmailMagicCues(
+      `${pixivMsg.subject}\n${pixivMsg.bodyText}`,
+      pixivMsg.threadId,
+      threadsWithPackages
+    );
+    expect(otpCrossSuggestions).toEqual([]);
+
+    // Explicit tracking query returns at most one suggestion per tracking number (the newest one)
+    const trackingSuggestions = findCrossEmailMagicCues(
+      'Can you share my Royal Mail package tracking status?',
+      'thr_other',
+      threadsWithPackages
+    );
+    const matchingRm = trackingSuggestions.filter(
+      (s) => s.entity.confirmationCode === 'FP149460742GB'
+    );
+    expect(matchingRm).toHaveLength(1);
+    expect(matchingRm[0].entity.statusBadge?.toLowerCase()).toBe('delivered');
+  });
 });

@@ -17,7 +17,7 @@ on:
         description: Release tag name (when create_release is enabled on manual dispatch)
         required: false
         type: string
-        default: v1.0.4
+        default: v1.0.5
 
 permissions:
   contents: write
