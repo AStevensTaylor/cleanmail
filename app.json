@@ -1,0 +1,49 @@
+{
+  "expo": {
+    "name": "CleanMail",
+    "slug": "cleanmail",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "icon": "./assets/icon.png",
+    "scheme": "cleanmail",
+    "userInterfaceStyle": "automatic",
+    "ios": {
+      "bundleIdentifier": "com.cleanmail.app",
+      "supportsTablet": true
+    },
+    "android": {
+      "package": "com.cleanmail.app",
+      "versionCode": 1,
+      "adaptiveIcon": {
+        "backgroundColor": "#1A73E8",
+        "foregroundImage": "./assets/icon.png"
+      }
+    },
+    "web": {
+      "output": "single",
+      "bundler": "metro",
+      "favicon": "./assets/icon.png"
+    },
+    "plugins": [
+      "expo-router",
+      "expo-sqlite",
+      "expo-notifications",
+      "expo-secure-store",
+      "@react-native-ai/apple",
+      [
+        "expo-build-properties",
+        {
+          "android": {
+            "minSdkVersion": 26,
+            "kotlinVersion": "2.4.0",
+            "buildArchs": ["arm64-v8a", "x86_64"],
+            "enableMinifyInReleaseBuilds": false
+          }
+        }
+      ]
+    ],
+    "experiments": {
+      "typedRoutes": true
+    }
+  }
+}

@@ -1,0 +1,155 @@
+name: Android APK Release
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      create_release:
+        description: Publish a GitHub Release with the built APK
+        required: false
+        type: boolean
+        default: false
+      release_tag:
+        description: Release tag name (when create_release is enabled on manual dispatch)
+        required: false
+        type: string
+        default: v1.0.0
+
+permissions:
+  contents: write
+
+jobs:
+  build-android-apk:
+    name: Build Android Release APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Set up JDK 17 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Set up Gradle cache
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Install npm dependencies
+        run: npm ci
+
+      - name: Download llama.rn prebuilt Android native artifacts
+        run: node ./node_modules/llama.rn/install/download-native-artifacts.js
+
+      - name: Typecheck and test before native build
+        run: |
+          npm run typecheck
+          npm test
+
+      - name: Generate native Android project (Expo Prebuild)
+        run: CI=1 npx expo prebuild --platform android --clean
+
+      - name: Configure optional release keystore signing
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "Configuring custom release keystore signing..."
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > android/app/release.keystore
+            {
+              echo ""
+              echo "CLEANMAIL_UPLOAD_STORE_FILE=release.keystore"
+              echo "CLEANMAIL_UPLOAD_STORE_PASSWORD=${ANDROID_KEYSTORE_PASSWORD}"
+              echo "CLEANMAIL_UPLOAD_KEY_ALIAS=${ANDROID_KEY_ALIAS}"
+              echo "CLEANMAIL_UPLOAD_KEY_PASSWORD=${ANDROID_KEY_PASSWORD}"
+            } >> android/gradle.properties
+            node -e '
+              const fs = require("fs");
+              const p = "android/app/build.gradle";
+              let gradle = fs.readFileSync(p, "utf8");
+              const releaseSigning = `        release {
+            if (project.hasProperty("CLEANMAIL_UPLOAD_STORE_FILE")) {
+                storeFile file(CLEANMAIL_UPLOAD_STORE_FILE)
+                storePassword CLEANMAIL_UPLOAD_STORE_PASSWORD
+                keyAlias CLEANMAIL_UPLOAD_KEY_ALIAS
+                keyPassword CLEANMAIL_UPLOAD_KEY_PASSWORD
+            }
+        }`;
+              gradle = gradle.replace(
+                /signingConfigs\s*\{[\s\S]*?\n\s*\}/,
+                (block) => block.replace(/\n\s*\}$/, `\n${releaseSigning}\n    }`)
+              );
+              gradle = gradle.replace(
+                /(buildTypes\s*\{[\s\S]*?release\s*\{[\s\S]*?)signingConfig\s+signingConfigs\.debug/,
+                "$1signingConfig signingConfigs.release"
+              );
+              fs.writeFileSync(p, gradle);
+            '
+          else
+            echo "No ANDROID_KEYSTORE_BASE64 secret set; using Expo default assembleRelease signing."
+          fi
+
+      - name: Build Android Release APK
+        run: |
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleRelease --no-daemon -Dorg.gradle.jvmargs="-Xmx4096m -XX:MaxMetaspaceSize=1024m"
+
+      - name: Stage APK and SHA256 checksum
+        id: package
+        run: |
+          mkdir -p release-artifacts
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VERSION="${GITHUB_REF_NAME}"
+          elif [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ] && [ -n "${{ inputs.release_tag }}" ]; then
+            VERSION="${{ inputs.release_tag }}"
+          else
+            VERSION="main-${GITHUB_SHA::7}"
+          fi
+          APK_SRC="android/app/build/outputs/apk/release/app-release.apk"
+          if [ ! -f "$APK_SRC" ]; then
+            echo "Expected APK not found at $APK_SRC"
+            find android/app/build/outputs -type f || true
+            exit 1
+          fi
+          APK_OUT="release-artifacts/cleanmail-${VERSION}.apk"
+          cp "$APK_SRC" "$APK_OUT"
+          (cd release-artifacts && sha256sum "cleanmail-${VERSION}.apk" > SHA256SUMS.txt)
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "apk_path=${APK_OUT}" >> "$GITHUB_OUTPUT"
+          ls -lh release-artifacts/
+
+      - name: Upload APK build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cleanmail-android-apk-${{ steps.package.outputs.version }}
+          path: release-artifacts/
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.create_release)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.package.outputs.version }}
+          name: CleanMail ${{ steps.package.outputs.version }}
+          generate_release_notes: true
+          files: |
+            release-artifacts/cleanmail-*.apk
+            release-artifacts/SHA256SUMS.txt
