@@ -1,5 +1,6 @@
 import React from 'react';
 import {
+  ActivityIndicator,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -11,6 +12,11 @@ import { MaterialIcons } from '@expo/vector-icons';
 import { useTheme } from '@/theme/useTheme';
 import { useMailStore } from '@/store/mailStore';
 import { getInitials } from '@/theme/colors';
+import { aiEngine } from '@/services/ai/aiEngine';
+import {
+  collectContactHints,
+  looksLikeNaturalLanguage,
+} from '@/services/ai/naturalLanguageSearch';
 
 interface SearchHeaderProps {
   showMenuButton: boolean;
@@ -45,11 +51,49 @@ export function SearchHeader({
   const trashThreads = useMailStore((s) => s.trashThreads);
   const setThreadsRead = useMailStore((s) => s.setThreadsRead);
   const threads = useMailStore((s) => s.threads);
+  const labels = useMailStore((s) => s.labels);
+  const settings = useMailStore((s) => s.settings);
   const accounts = useMailStore((s) => s.accounts);
   const activeAccountId = useMailStore((s) => s.activeAccountId);
   const searchRemoteGmail = useMailStore((s) => s.searchRemoteGmail);
 
   const [isSearchFocused, setIsSearchFocused] = React.useState(false);
+  const [aiParsing, setAiParsing] = React.useState(false);
+  const [aiTranslation, setAiTranslation] = React.useState<{
+    originalText: string;
+    gmailQuery: string;
+    explanation: string;
+    provider: string;
+  } | null>(null);
+
+  const handleAiSearch = async (rawInput?: string) => {
+    const input = (rawInput ?? searchQuery).trim();
+    if (!input || aiParsing) return;
+    setAiParsing(true);
+    try {
+      const contacts = collectContactHints(threads, input);
+      const res = await aiEngine.parseNaturalLanguageSearch(
+        input,
+        { labels, contacts },
+        {
+          preferredProvider: settings.aiPreferredProvider,
+          activeLlamaModelPath: settings.activeLlamaModelPath,
+        }
+      );
+      setSearchChips({});
+      setSearchQuery(res.gmailQuery);
+      setAiTranslation({
+        originalText: res.originalText,
+        gmailQuery: res.gmailQuery,
+        explanation: res.explanation,
+        provider: res.provider,
+      });
+      addRecentSearch(res.gmailQuery);
+      void searchRemoteGmail(res.gmailQuery);
+    } finally {
+      setAiParsing(false);
+    }
+  };
 
   const activeAccount =
     accounts.find((a) => a.id === activeAccountId) ?? accounts[0];
@@ -185,14 +229,26 @@ export function SearchHeader({
 
         <TextInput
           value={searchQuery}
-          onChangeText={setSearchQuery}
+          onChangeText={(txt) => {
+            setSearchQuery(txt);
+            if (!txt.trim()) {
+              setAiTranslation(null);
+            }
+          }}
           onFocus={() => setIsSearchFocused(true)}
           onBlur={() => setIsSearchFocused(false)}
           onSubmitEditing={() => {
-            addRecentSearch(searchQuery);
-            void searchRemoteGmail(searchQuery);
+            if (
+              looksLikeNaturalLanguage(searchQuery) &&
+              searchQuery.trim() !== aiTranslation?.gmailQuery
+            ) {
+              void handleAiSearch(searchQuery);
+            } else {
+              addRecentSearch(searchQuery);
+              void searchRemoteGmail(searchQuery);
+            }
           }}
-          placeholder="Search mail (from:, label:, has:attachment...)"
+          placeholder="Search mail or ask in plain English..."
           placeholderTextColor={theme.textMuted}
           returnKeyType="search"
           autoCapitalize="none"
@@ -200,11 +256,43 @@ export function SearchHeader({
           style={[styles.searchInput, { color: theme.textPrimary }]}
         />
 
+        {searchQuery.trim().length > 0 && (
+          <Pressable
+            onPress={() => void handleAiSearch()}
+            disabled={aiParsing}
+            hitSlop={6}
+            style={[
+              styles.aiSearchBtn,
+              {
+                backgroundColor: theme.cueSurface,
+                borderColor: theme.cueBorder,
+              },
+            ]}
+            accessibilityLabel="Translate plain English search with AI"
+          >
+            {aiParsing ? (
+              <ActivityIndicator size="small" color={theme.cueAccent} />
+            ) : (
+              <>
+                <MaterialIcons
+                  name="auto-awesome"
+                  size={14}
+                  color={theme.cueAccent}
+                />
+                <Text style={[styles.aiSearchText, { color: theme.cueAccent }]}>
+                  AI
+                </Text>
+              </>
+            )}
+          </Pressable>
+        )}
+
         {hasSearch && (
           <Pressable
             onPress={() => {
               setSearchQuery('');
               setSearchChips({});
+              setAiTranslation(null);
             }}
             hitSlop={8}
             style={styles.clearBtn}
@@ -249,6 +337,48 @@ export function SearchHeader({
           )}
         </Pressable>
       </View>
+
+      {aiTranslation && searchQuery.trim().length > 0 && (
+        <View
+          style={[
+            styles.aiTranslationBar,
+            {
+              backgroundColor: theme.cueSurface,
+              borderColor: theme.cueBorder,
+            },
+          ]}
+        >
+          <MaterialIcons
+            name="auto-awesome"
+            size={14}
+            color={theme.cueAccent}
+          />
+          <Text
+            numberOfLines={2}
+            style={[styles.aiTranslationText, { color: theme.textPrimary }]}
+          >
+            AI filter ({aiTranslation.provider.toUpperCase()}):{' '}
+            {aiTranslation.explanation}
+          </Text>
+          <Pressable
+            onPress={() => {
+              const orig = aiTranslation.originalText;
+              setAiTranslation(null);
+              setSearchQuery(orig);
+              void searchRemoteGmail(orig);
+            }}
+            hitSlop={6}
+            style={[
+              styles.literalBtn,
+              { backgroundColor: theme.surface, borderColor: theme.border },
+            ]}
+          >
+            <Text style={[styles.literalBtnText, { color: theme.primary }]}>
+              Use literal
+            </Text>
+          </Pressable>
+        </View>
+      )}
 
       {(isSearchFocused || hasSearch) && (
         <ScrollView
@@ -474,6 +604,43 @@ const styles = StyleSheet.create({
   },
   clearBtn: {
     padding: 4,
+  },
+  aiSearchBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 3,
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    borderRadius: 12,
+    borderWidth: 1,
+  },
+  aiSearchText: {
+    fontSize: 11,
+    fontWeight: '800',
+  },
+  aiTranslationBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 7,
+    borderRadius: 14,
+    borderWidth: 1,
+  },
+  aiTranslationText: {
+    flex: 1,
+    fontSize: 12,
+    fontWeight: '600',
+  },
+  literalBtn: {
+    paddingHorizontal: 9,
+    paddingVertical: 4,
+    borderRadius: 10,
+    borderWidth: 1,
+  },
+  literalBtnText: {
+    fontSize: 11,
+    fontWeight: '700',
   },
   cueQuickBtn: {
     flexDirection: 'row',

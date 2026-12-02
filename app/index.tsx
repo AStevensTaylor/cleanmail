@@ -31,6 +31,7 @@ import {
   buildQueryFromChips,
   searchThreadsChronologically,
 } from '@/services/search/gmailQueryParser';
+import { gmailQueryToFilterCriteria } from '@/services/ai/naturalLanguageSearch';
 import { EmailThread, SwipeAction } from '@/types/mail';
 
 export default function MailboxScreen() {
@@ -539,7 +540,7 @@ export default function MailboxScreen() {
       <FilterEditorModal
         visible={filterModalOpen}
         initialCriteria={
-          combinedSearch ? { query: combinedSearch } : undefined
+          combinedSearch ? gmailQueryToFilterCriteria(combinedSearch) : undefined
         }
         onClose={() => setFilterModalOpen(false)}
       />

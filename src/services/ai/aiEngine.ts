@@ -4,6 +4,8 @@ import {
   AIProviderKind,
   EmailMessage,
   EmailThread,
+  FilterAction,
+  FilterCriteria,
   MagicCueEntity,
   MagicCueSuggestion,
   ThreadSummary,
@@ -16,6 +18,19 @@ import {
   stripQuotedTextAndSignatures,
   summarizeThreadLocally,
 } from './localHeuristicEngine';
+import {
+  buildNLFilterPrompts,
+  buildNLSearchPrompts,
+  matchUserLabel,
+  NaturalLanguageContext,
+  NaturalLanguageFilterResult,
+  NaturalLanguageSearchResult,
+  NLFilterAiSchema,
+  NLSearchAiSchema,
+  parseNaturalLanguageFilterLocally,
+  parseNaturalLanguageSearchLocally,
+} from './naturalLanguageSearch';
+import { parseGmailQuery } from '@/services/search/gmailQueryParser';
 import { nativeAIProviders } from './nativeProviders';
 
 const SummaryJsonSchema = z.object({
@@ -250,6 +265,149 @@ export class OnDeviceAIEngine {
     }
 
     return null;
+  }
+
+  async parseNaturalLanguageSearch(
+    rawText: string,
+    context: NaturalLanguageContext,
+    options?: {
+      preferredProvider: AIProviderKind | 'auto';
+      activeLlamaModelPath?: string;
+    }
+  ): Promise<NaturalLanguageSearchResult> {
+    const fallback = parseNaturalLanguageSearchLocally(rawText, context);
+    if (!rawText.trim() || !options) {
+      return fallback;
+    }
+
+    const caps = await this.getCapabilities(
+      options.preferredProvider,
+      options.activeLlamaModelPath
+    );
+    if (caps.activeProvider === 'heuristic') {
+      return fallback;
+    }
+
+    try {
+      const { system, prompt } = buildNLSearchPrompts(rawText, context);
+      const res = await nativeAIProviders.generateWithNativeProvider({
+        provider: caps.activeProvider,
+        llamaModelPath: caps.activeLlamaModelPath,
+        maxOutputTokens: 180,
+        system,
+        prompt,
+      });
+
+      const parsed = NLSearchAiSchema.safeParse(extractFirstJsonObject(res.text));
+      if (parsed.success) {
+        const cleanedQuery = parsed.data.gmailQuery.trim();
+        const gmailParsed = parseGmailQuery(cleanedQuery);
+        if (cleanedQuery && gmailParsed.raw.length > 0) {
+          return {
+            originalText: rawText.trim(),
+            gmailQuery: cleanedQuery,
+            explanation:
+              parsed.data.explanation?.trim() ||
+              fallback.explanation ||
+              cleanedQuery,
+            provider: res.provider,
+            usedAI: true,
+          };
+        }
+      }
+    } catch {
+      // Fall back cleanly to deterministic NL search parser
+    }
+
+    return fallback;
+  }
+
+  async parseNaturalLanguageFilter(
+    rawText: string,
+    context: NaturalLanguageContext,
+    options?: {
+      preferredProvider: AIProviderKind | 'auto';
+      activeLlamaModelPath?: string;
+    }
+  ): Promise<NaturalLanguageFilterResult> {
+    const fallback = parseNaturalLanguageFilterLocally(rawText, context);
+    if (!rawText.trim() || !options) {
+      return fallback;
+    }
+
+    const caps = await this.getCapabilities(
+      options.preferredProvider,
+      options.activeLlamaModelPath
+    );
+    if (caps.activeProvider === 'heuristic') {
+      return fallback;
+    }
+
+    try {
+      const { system, prompt } = buildNLFilterPrompts(rawText, context);
+      const res = await nativeAIProviders.generateWithNativeProvider({
+        provider: caps.activeProvider,
+        llamaModelPath: caps.activeLlamaModelPath,
+        maxOutputTokens: 260,
+        system,
+        prompt,
+      });
+
+      const parsed = NLFilterAiSchema.safeParse(extractFirstJsonObject(res.text));
+      if (parsed.success) {
+        const c = parsed.data.criteria;
+        const criteria: FilterCriteria = {
+          ...(c.from?.trim() ? { from: c.from.trim() } : {}),
+          ...(c.to?.trim() ? { to: c.to.trim() } : {}),
+          ...(c.subject?.trim() ? { subject: c.subject.trim() } : {}),
+          ...(c.query?.trim() ? { query: c.query.trim() } : {}),
+          ...(c.negatedQuery?.trim()
+            ? { negatedQuery: c.negatedQuery.trim() }
+            : {}),
+          ...(c.hasAttachment ? { hasAttachment: true } : {}),
+        };
+
+        const hasCriterion = Object.keys(criteria).length > 0;
+        if (hasCriterion) {
+          const a = parsed.data.action;
+          const action: FilterAction = {
+            ...(a.skipInbox ? { skipInbox: true } : {}),
+            ...(a.markAsRead ? { markAsRead: true } : {}),
+            ...(a.star ? { star: true } : {}),
+            ...(a.markImportant ? { markImportant: true } : {}),
+            ...(a.neverSpam ? { neverSpam: true } : {}),
+            ...(a.deleteIt ? { deleteIt: true } : {}),
+            ...(a.category ? { category: a.category } : {}),
+            ...(a.notifyOverride ? { notifyOverride: a.notifyOverride } : {}),
+          };
+
+          let suggestedNewLabelName: string | undefined;
+          if (a.labelName?.trim()) {
+            const matched = matchUserLabel(a.labelName, context.labels);
+            if (matched) {
+              action.addLabelIds = [matched.id];
+            } else {
+              suggestedNewLabelName = a.labelName.trim();
+            }
+          }
+
+          return {
+            originalText: rawText.trim(),
+            name: parsed.data.name?.trim() || fallback.name,
+            criteria,
+            action,
+            explanation:
+              parsed.data.explanation?.trim() || fallback.explanation,
+            provider: res.provider,
+            ...(suggestedNewLabelName ? { suggestedNewLabelName } : {}),
+          };
+        }
+      }
+    } catch {
+      // Fall back cleanly to deterministic NL filter builder
+    }
+
+    return fallback;
   }
 
   async downloadLlamaModel(

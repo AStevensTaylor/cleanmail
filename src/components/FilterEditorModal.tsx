@@ -1,5 +1,6 @@
 import React from 'react';
 import {
+  ActivityIndicator,
   Modal,
   Pressable,
   ScrollView,
@@ -13,6 +14,8 @@ import { MaterialIcons } from '@expo/vector-icons';
 import { useTheme } from '@/theme/useTheme';
 import { useMailStore } from '@/store/mailStore';
 import { findThreadsMatchingFilter } from '@/services/filters/filterEngine';
+import { aiEngine } from '@/services/ai/aiEngine';
+import { collectContactHints } from '@/services/ai/naturalLanguageSearch';
 import {
   FilterAction,
   FilterCriteria,
@@ -50,13 +53,25 @@ export function FilterEditorModal({
   const messages = useMailStore((s) => s.messages);
   const accounts = useMailStore((s) => s.accounts);
   const activeAccountId = useMailStore((s) => s.activeAccountId);
+  const settings = useMailStore((s) => s.settings);
   const createFilter = useMailStore((s) => s.createFilter);
   const updateFilter = useMailStore((s) => s.updateFilter);
+  const createLabel = useMailStore((s) => s.createLabel);
 
   const accountId =
     editingFilter?.accountId ??
     (activeAccountId === 'ALL' ? accounts[0]?.id : activeAccountId) ??
     '';
+
+  const [nlPrompt, setNlPrompt] = React.useState('');
+  const [nlBuilding, setNlBuilding] = React.useState(false);
+  const [nlSummary, setNlSummary] = React.useState<{
+    explanation: string;
+    provider: string;
+  } | null>(null);
+  const [suggestedNewLabel, setSuggestedNewLabel] = React.useState<string | null>(
+    null
+  );
 
   const [name, setName] = React.useState('');
   const [from, setFrom] = React.useState('');
@@ -82,6 +97,10 @@ export function FilterEditorModal({
     if (!visible) return;
     const crit = editingFilter?.criteria ?? initialCriteria ?? {};
     const act = editingFilter?.action ?? {};
+    setNlPrompt('');
+    setNlBuilding(false);
+    setNlSummary(null);
+    setSuggestedNewLabel(null);
     setName(editingFilter?.name ?? '');
     setFrom(crit.from ?? '');
     setTo(crit.to ?? '');
@@ -129,6 +148,59 @@ export function FilterEditorModal({
   }, [hasAnyCriteria, threads, messages, currentCriteria, labels]);
 
   const userLabels = labels.filter((l) => l.type === 'user');
+
+  const handleBuildFromNaturalLanguage = async () => {
+    const promptText = nlPrompt.trim();
+    if (!promptText || nlBuilding) return;
+    setNlBuilding(true);
+    try {
+      const contacts = collectContactHints(threads, promptText);
+      const parsed = await aiEngine.parseNaturalLanguageFilter(
+        promptText,
+        { labels, contacts },
+        {
+          preferredProvider: settings.aiPreferredProvider,
+          activeLlamaModelPath: settings.activeLlamaModelPath,
+        }
+      );
+
+      setName(parsed.name ?? '');
+      setFrom(parsed.criteria.from ?? '');
+      setTo(parsed.criteria.to ?? '');
+      setSubject(parsed.criteria.subject ?? '');
+      setQuery(parsed.criteria.query ?? '');
+      setNegatedQuery(parsed.criteria.negatedQuery ?? '');
+      setHasAttachment(Boolean(parsed.criteria.hasAttachment));
+
+      setSkipInbox(Boolean(parsed.action.skipInbox));
+      setMarkAsRead(Boolean(parsed.action.markAsRead));
+      setStar(Boolean(parsed.action.star));
+      setMarkImportant(Boolean(parsed.action.markImportant));
+      setNeverSpam(Boolean(parsed.action.neverSpam));
+      setDeleteIt(Boolean(parsed.action.deleteIt));
+      setSelectedLabelId(parsed.action.addLabelIds?.[0] ?? '');
+      setCategory(parsed.action.category);
+      setNotifyOverride(parsed.action.notifyOverride ?? 'default');
+
+      setNlSummary({
+        explanation: parsed.explanation,
+        provider: parsed.provider,
+      });
+      setSuggestedNewLabel(parsed.suggestedNewLabelName ?? null);
+    } finally {
+      setNlBuilding(false);
+    }
+  };
+
+  const handleCreateSuggestedLabel = () => {
+    if (!suggestedNewLabel || !accountId) return;
+    const created = createLabel({
+      name: suggestedNewLabel,
+      accountId,
+    });
+    setSelectedLabelId(created.id);
+    setSuggestedNewLabel(null);
+  };
 
   const handleSave = () => {
     if (!hasAnyCriteria) return;
@@ -209,6 +281,108 @@ export function FilterEditorModal({
           </View>
 
           <ScrollView contentContainerStyle={styles.body}>
+            <View
+              style={[
+                styles.aiCard,
+                {
+                  backgroundColor: theme.cueSurface,
+                  borderColor: theme.cueBorder,
+                },
+              ]}
+            >
+              <View style={styles.aiHeader}>
+                <MaterialIcons
+                  name="auto-awesome"
+                  size={15}
+                  color={theme.cueAccent}
+                />
+                <Text style={[styles.aiHeading, { color: theme.cueAccent }]}>
+                  DESCRIBE FILTER WITH LOCAL AI
+                </Text>
+              </View>
+              <View style={styles.aiRow}>
+                <TextInput
+                  value={nlPrompt}
+                  onChangeText={setNlPrompt}
+                  onSubmitEditing={() => void handleBuildFromNaturalLanguage()}
+                  placeholder="e.g. Skip inbox, mark read, and label @substack.com as Reading"
+                  placeholderTextColor={theme.textMuted}
+                  returnKeyType="go"
+                  style={[
+                    styles.aiInput,
+                    {
+                      color: theme.textPrimary,
+                      backgroundColor: theme.surface,
+                      borderColor: theme.border,
+                    },
+                  ]}
+                />
+                <Pressable
+                  onPress={() => void handleBuildFromNaturalLanguage()}
+                  disabled={!nlPrompt.trim() || nlBuilding}
+                  style={[
+                    styles.aiBuildBtn,
+                    {
+                      backgroundColor: nlPrompt.trim()
+                        ? theme.cueAccent
+                        : theme.chipBackground,
+                    },
+                  ]}
+                >
+                  {nlBuilding ? (
+                    <ActivityIndicator size="small" color="#FFFFFF" />
+                  ) : (
+                    <Text
+                      style={{
+                        color: nlPrompt.trim() ? '#FFFFFF' : theme.textMuted,
+                        fontSize: 12,
+                        fontWeight: '700',
+                      }}
+                    >
+                      Build
+                    </Text>
+                  )}
+                </Pressable>
+              </View>
+
+              {nlSummary && (
+                <Text
+                  style={[styles.aiSummaryText, { color: theme.textPrimary }]}
+                >
+                  Built with {nlSummary.provider.toUpperCase()}:{' '}
+                  {nlSummary.explanation}
+                </Text>
+              )}
+
+              {suggestedNewLabel && accountId.length > 0 && (
+                <Pressable
+                  onPress={handleCreateSuggestedLabel}
+                  style={[
+                    styles.aiCreateLabelBtn,
+                    {
+                      backgroundColor: theme.primaryContainer,
+                      borderColor: theme.primary,
+                    },
+                  ]}
+                >
+                  <MaterialIcons
+                    name="new-label"
+                    size={15}
+                    color={theme.onPrimaryContainer}
+                  />
+                  <Text
+                    style={{
+                      color: theme.onPrimaryContainer,
+                      fontSize: 12,
+                      fontWeight: '700',
+                    }}
+                  >
+                    + Create &amp; select label "{suggestedNewLabel}"
+                  </Text>
+                </Pressable>
+              )}
+            </View>
+
             <Text style={[styles.sectionLabel, { color: theme.primary }]}>
               MATCH CRITERIA
             </Text>
@@ -607,5 +781,57 @@ const styles = StyleSheet.create({
     padding: 12,
     marginTop: 8,
     gap: 8,
+  },
+  aiCard: {
+    borderRadius: 14,
+    borderWidth: 1,
+    padding: 12,
+    gap: 8,
+    marginBottom: 4,
+  },
+  aiHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  aiHeading: {
+    fontSize: 11,
+    fontWeight: '800',
+    letterSpacing: 0.7,
+  },
+  aiRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  aiInput: {
+    flex: 1,
+    borderWidth: 1,
+    borderRadius: 10,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    fontSize: 13,
+  },
+  aiBuildBtn: {
+    paddingHorizontal: 14,
+    paddingVertical: 9,
+    borderRadius: 10,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  aiSummaryText: {
+    fontSize: 12,
+    fontWeight: '600',
+    lineHeight: 17,
+  },
+  aiCreateLabelBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    alignSelf: 'flex-start',
+    gap: 6,
+    borderWidth: 1,
+    borderRadius: 10,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
   },
 });
