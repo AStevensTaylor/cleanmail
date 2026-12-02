@@ -1,9 +1,16 @@
 import React from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
-import ReanimatedSwipeable, {
-  SwipeDirection,
-  SwipeableMethods,
-} from 'react-native-gesture-handler/ReanimatedSwipeable';
+import {
+  GestureDetector,
+  PanGestureConfig,
+  usePanGesture,
+} from 'react-native-gesture-handler';
+import Animated, {
+  useAnimatedStyle,
+  useSharedValue,
+  withSpring,
+} from 'react-native-reanimated';
+import { scheduleOnRN } from 'react-native-worklets';
 import { MaterialIcons } from '@expo/vector-icons';
 import * as Haptics from 'expo-haptics';
 import { EmailThread, GmailLabel, MagicCueEntity, SwipeAction } from '@/types/mail';
@@ -68,6 +75,9 @@ function getCueBadgeMeta(cue: MagicCueEntity): {
   }
 }
 
+const SWIPE_TRIGGER_THRESHOLD = 84;
+const MAX_SWIPE_DISTANCE = 136;
+
 export const ThreadRow = React.memo(function ThreadRow({
   thread,
   labels,
@@ -82,7 +92,8 @@ export const ThreadRow = React.memo(function ThreadRow({
   onSwipeAction,
 }: ThreadRowProps) {
   const theme = useTheme();
-  const swipeableRef = React.useRef<SwipeableMethods>(null);
+  const translateX = useSharedValue(0);
+  const crossedThreshold = useSharedValue(false);
 
   const primarySender = thread.participants[0] ?? {
     name: 'Unknown',
@@ -158,15 +169,104 @@ export const ThreadRow = React.memo(function ThreadRow({
     );
   };
 
-  const handleOpen = (direction: SwipeDirection) => {
-    const action =
-      direction === SwipeDirection.RIGHT ? swipeRight : swipeLeft;
-    if (action !== 'none') {
-      void Haptics.selectionAsync().catch(() => undefined);
-      onSwipeAction(action);
-    }
-    swipeableRef.current?.close();
-  };
+  const fireHaptic = React.useCallback(() => {
+    void Haptics.selectionAsync().catch(() => undefined);
+  }, []);
+
+  const triggerSwipeAction = React.useCallback(
+    (direction: 'left' | 'right') => {
+      const action = direction === 'right' ? swipeRight : swipeLeft;
+      if (action !== 'none') {
+        void Haptics.selectionAsync().catch(() => undefined);
+        onSwipeAction(action);
+      }
+    },
+    [swipeLeft, swipeRight, onSwipeAction]
+  );
+
+  const panConfig = React.useMemo<PanGestureConfig>(
+    () => ({
+      enabled: swipeLeft !== 'none' || swipeRight !== 'none',
+      activeOffsetX: [
+        swipeLeft !== 'none' ? -28 : -10000,
+        swipeRight !== 'none' ? 28 : 10000,
+      ],
+      // Fail horizontal swipe immediately once vertical scroll moves >= 8px
+      failOffsetY: [-8, 8],
+      cancelsTouchesInView: true,
+      onUpdate: (event) => {
+        'worklet';
+        const minX = swipeLeft !== 'none' ? -MAX_SWIPE_DISTANCE : 0;
+        const maxX = swipeRight !== 'none' ? MAX_SWIPE_DISTANCE : 0;
+        const clamped = Math.max(
+          minX,
+          Math.min(maxX, event.translationX * 0.85)
+        );
+        translateX.value = clamped;
+
+        const isPast = Math.abs(clamped) >= SWIPE_TRIGGER_THRESHOLD;
+        if (isPast && !crossedThreshold.value) {
+          crossedThreshold.value = true;
+          scheduleOnRN(fireHaptic);
+        } else if (!isPast && crossedThreshold.value) {
+          crossedThreshold.value = false;
+        }
+      },
+      onDeactivate: (event) => {
+        'worklet';
+        const curX = translateX.value;
+        const isFastFlick =
+          Math.abs(event.velocityX) > 700 && Math.abs(curX) >= 44;
+        if (
+          !event.canceled &&
+          (Math.abs(curX) >= SWIPE_TRIGGER_THRESHOLD || isFastFlick)
+        ) {
+          if (curX > 0 && swipeRight !== 'none') {
+            scheduleOnRN(triggerSwipeAction, 'right');
+          } else if (curX < 0 && swipeLeft !== 'none') {
+            scheduleOnRN(triggerSwipeAction, 'left');
+          }
+        }
+        crossedThreshold.value = false;
+        translateX.value = withSpring(0, {
+          damping: 24,
+          stiffness: 280,
+          overshootClamping: true,
+        });
+      },
+      onFinalize: () => {
+        'worklet';
+        crossedThreshold.value = false;
+        translateX.value = withSpring(0, {
+          damping: 24,
+          stiffness: 280,
+          overshootClamping: true,
+        });
+      },
+    }),
+    [
+      swipeLeft,
+      swipeRight,
+      translateX,
+      crossedThreshold,
+      fireHaptic,
+      triggerSwipeAction,
+    ]
+  );
+
+  const panGesture = usePanGesture(panConfig);
+
+  const rowAnimatedStyle = useAnimatedStyle(() => ({
+    transform: [{ translateX: translateX.value }],
+  }));
+
+  const leftActionAnimatedStyle = useAnimatedStyle(() => ({
+    opacity: translateX.value > 0 ? 1 : 0,
+  }));
+
+  const rightActionAnimatedStyle = useAnimatedStyle(() => ({
+    opacity: translateX.value < 0 ? 1 : 0,
+  }));
 
   const rowBody = (
     <Pressable
@@ -359,27 +459,27 @@ export const ThreadRow = React.memo(function ThreadRow({
   }
 
   return (
-    <ReanimatedSwipeable
-      ref={swipeableRef}
-      friction={2}
-      leftThreshold={64}
-      rightThreshold={64}
-      overshootLeft={false}
-      overshootRight={false}
-      renderLeftActions={
-        swipeRight !== 'none'
-          ? () => renderActionPanel(swipeRight, 'left')
-          : undefined
-      }
-      renderRightActions={
-        swipeLeft !== 'none'
-          ? () => renderActionPanel(swipeLeft, 'right')
-          : undefined
-      }
-      onSwipeableOpen={handleOpen}
-    >
-      {rowBody}
-    </ReanimatedSwipeable>
+    <GestureDetector gesture={panGesture} touchAction="pan-y">
+      <View style={styles.swipeContainer}>
+        {swipeRight !== 'none' && (
+          <Animated.View
+            pointerEvents="none"
+            style={[styles.bgActionLayer, leftActionAnimatedStyle]}
+          >
+            {renderActionPanel(swipeRight, 'left')}
+          </Animated.View>
+        )}
+        {swipeLeft !== 'none' && (
+          <Animated.View
+            pointerEvents="none"
+            style={[styles.bgActionLayer, rightActionAnimatedStyle]}
+          >
+            {renderActionPanel(swipeLeft, 'right')}
+          </Animated.View>
+        )}
+        <Animated.View style={rowAnimatedStyle}>{rowBody}</Animated.View>
+      </View>
+    </GestureDetector>
   );
 });
 
@@ -484,6 +584,13 @@ const styles = StyleSheet.create({
   labelPillText: {
     fontSize: 11,
     fontWeight: '600',
+  },
+  swipeContainer: {
+    position: 'relative',
+    overflow: 'hidden',
+  },
+  bgActionLayer: {
+    ...StyleSheet.absoluteFill,
   },
   swipePanel: {
     flex: 1,

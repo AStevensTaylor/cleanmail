@@ -14,6 +14,7 @@ import {
   GmailLabel,
   GmailLabelColor,
   LabelNotifyOverride,
+  MagicCueEntity,
   MailboxViewId,
   NotificationDecision,
   NotificationSettings,
@@ -52,7 +53,12 @@ import {
   dispatchSmartNotification,
   registerBackgroundSyncTask,
 } from '@/services/notifications/notificationService';
-import { gmailApi, GmailApiError } from '@/services/gmail/gmailApi';
+import {
+  gmailApi,
+  GmailApiError,
+  GmailQuotaPriority,
+  isRateLimitError,
+} from '@/services/gmail/gmailApi';
 import {
   clearAccountTokens,
   loadAccountTokens,
@@ -99,6 +105,8 @@ export interface MailStoreState {
   syncError: string | null;
   syncProgress: SyncProgressState | null;
   viewPageTokens: Record<string, string | undefined>;
+  dismissedCueIds: string[];
+  dismissedActionItemKeys: string[];
 
   hydrate: () => Promise<void>;
   setActiveView: (viewId: MailboxViewId) => void;
@@ -180,6 +188,9 @@ export interface MailStoreState {
   removeLlamaModel: (repoFileOrPath: string) => Promise<void>;
   setAIProviderPreference: (provider: AIProviderKind | 'auto') => Promise<void>;
   updateSettings: (partial: Partial<AppSettings>) => void;
+  dismissMagicCue: (cueId: string) => void;
+  dismissActionItem: (actionKey: string) => void;
+  restoreDismissedCues: () => void;
 
   ingestIncomingMessage: (
     message: EmailMessage,
@@ -214,12 +225,24 @@ const DEFAULT_CAPABILITIES: AICapabilities = {
   platform: 'unknown',
 };
 
-const FULL_SYNC_BATCH_CAP = 1000;
-const FULL_BODY_INITIAL_THRESHOLD = 150;
+const GMAIL_BATCH_SIZE = 20;
+const FULL_SYNC_BATCH_CAP = 250;
+const FULL_BODY_INITIAL_THRESHOLD = 80;
+const VIEW_SYNC_COOLDOWN_MS = 60_000;
 
 const accountSyncControllers = new Map<string, AbortController>();
 const accountSyncGenerations = new Map<string, number>();
 const activeFullSyncAccounts = new Set<string>();
+const viewLastSyncedAt = new Map<string, number>();
+
+function filterDismissedCues(
+  cues: MagicCueEntity[],
+  dismissedIds: string[]
+): MagicCueEntity[] {
+  if (!dismissedIds || dismissedIds.length === 0) return cues;
+  const dismissedSet = new Set(dismissedIds);
+  return cues.filter((c) => !dismissedSet.has(c.id));
+}
 
 function ensureAccountSyncContext(accountId: string): {
   generation: number;
@@ -255,6 +278,11 @@ function cancelAccountSync(accountId: string): void {
   }
   accountSyncControllers.delete(accountId);
   activeFullSyncAccounts.delete(accountId);
+  for (const key of Array.from(viewLastSyncedAt.keys())) {
+    if (key.startsWith(`${accountId}:`)) {
+      viewLastSyncedAt.delete(key);
+    }
+  }
 }
 
 function toPersistedState(state: MailStoreState): PersistedMailState {
@@ -273,6 +301,8 @@ function toPersistedState(state: MailStoreState): PersistedMailState {
     settings: state.settings,
     notificationSettings: state.notificationSettings,
     recentSearches: state.recentSearches,
+    dismissedCueIds: state.dismissedCueIds,
+    dismissedActionItemKeys: state.dismissedActionItemKeys,
   };
 }
 
@@ -523,7 +553,7 @@ async function fetchThreadsBatched(options: {
   requireFullBody?: boolean;
   forceRefetch?: boolean;
   batchSize?: number;
-  concurrency?: number;
+  priority?: GmailQuotaPriority;
   signal?: AbortSignal;
   generation: number;
   getState: () => MailStoreState;
@@ -532,7 +562,7 @@ async function fetchThreadsBatched(options: {
     deletedIds: string[],
     processedCount: number
   ) => void | Promise<void>;
-}): Promise<number> {
+}): Promise<{ fetchedCount: number; rateLimited: boolean }> {
   const seen = new Set<string>();
   const uniqueItems: Array<{ id: string; historyId?: string }> = [];
   for (const item of options.items) {
@@ -571,12 +601,13 @@ async function fetchThreadsBatched(options: {
   });
 
   if (pending.length === 0) {
-    return 0;
+    return { fetchedCount: 0, rateLimited: false };
   }
 
-  const batchSize = options.batchSize ?? 12;
-  const concurrency = options.concurrency ?? 5;
+  const batchSize = options.batchSize ?? GMAIL_BATCH_SIZE;
+  const priority = options.priority ?? 'foreground';
   let totalFetched = 0;
+  let rateLimited = false;
 
   for (let start = 0; start < pending.length; start += batchSize) {
     if (
@@ -587,50 +618,40 @@ async function fetchThreadsBatched(options: {
     }
 
     const slice = pending.slice(start, start + batchSize);
-    const fetched: FetchedThreadBundle[] = [];
-    const deletedIds: string[] = [];
-    let cursor = 0;
-
-    const worker = async () => {
-      while (cursor < slice.length) {
-        if (
-          options.signal?.aborted ||
-          isSyncCancelled(options.accountId, options.generation, options.getState)
-        ) {
-          return;
-        }
-        const workIndex = cursor++;
-        const item = slice[workIndex];
-        try {
-          const res = await withValidToken(
-            options.accountId,
-            options.getState,
-            (token) =>
-              gmailApi.getThread(
-                token,
-                options.accountId,
-                item.id,
-                item.fmt,
-                options.signal
-              )
-          );
-          fetched.push(res);
-        } catch (err) {
-          if (err instanceof Error && err.name === 'AbortError') {
-            return;
-          }
-          if (err instanceof GmailApiError && err.status === 404) {
-            deletedIds.push(item.id);
-          } else if (err instanceof GmailApiError && err.status === 401) {
-            throw err;
-          }
-          // Skip transient single-thread failure without aborting the batch
-        }
-      }
+    let batchResult: {
+      fetched: FetchedThreadBundle[];
+      deletedIds: string[];
+      rateLimited: boolean;
     };
 
-    const workerCount = Math.min(concurrency, slice.length);
-    await Promise.all(Array.from({ length: workerCount }, () => worker()));
+    try {
+      batchResult = await withValidToken(
+        options.accountId,
+        options.getState,
+        (token) =>
+          gmailApi.batchGetThreads(
+            token,
+            options.accountId,
+            slice.map((item) => ({ id: item.id, format: item.fmt })),
+            { signal: options.signal, priority }
+          )
+      );
+    } catch (err) {
+      if (err instanceof Error && err.name === 'AbortError') {
+        break;
+      }
+      if (err instanceof GmailApiError && err.status === 401) {
+        throw err;
+      }
+      if (
+        err instanceof GmailApiError &&
+        isRateLimitError(err.status, err.message, err.code)
+      ) {
+        rateLimited = true;
+        break;
+      }
+      continue;
+    }
 
     if (
       options.signal?.aborted ||
@@ -639,13 +660,24 @@ async function fetchThreadsBatched(options: {
       break;
     }
 
-    totalFetched += fetched.length;
-    if (fetched.length > 0 || deletedIds.length > 0) {
-      await options.onBatch(fetched, deletedIds, start + slice.length);
+    totalFetched += batchResult.fetched.length;
+    if (batchResult.fetched.length > 0 || batchResult.deletedIds.length > 0) {
+      await options.onBatch(
+        batchResult.fetched,
+        batchResult.deletedIds,
+        start + slice.length
+      );
+    }
+
+    if (batchResult.rateLimited) {
+      rateLimited = true;
+      if (priority === 'background') {
+        break;
+      }
     }
   }
 
-  return totalFetched;
+  return { fetchedCount: totalFetched, rateLimited };
 }
 
 function mergeFetchedBatchIntoState(
@@ -673,7 +705,14 @@ function mergeFetchedBatchIntoState(
 
   for (const item of fetched) {
     const existing = nextThreads[item.thread.id];
-    const cues = item.messages.flatMap((m) => aiEngine.extractMagicCues(m));
+    const cues = filterDismissedCues(
+      item.messages.flatMap((m) => aiEngine.extractMagicCues(m)),
+      state.dismissedCueIds
+    );
+    const existingCues = filterDismissedCues(
+      existing?.magicCues ?? [],
+      state.dismissedCueIds
+    );
 
     const mergedMsgs: EmailMessage[] = [];
     for (const incomingMsg of item.messages) {
@@ -708,7 +747,7 @@ function mergeFetchedBatchIntoState(
       isMuted: existing?.isMuted ?? false,
       snoozedUntil: existing?.snoozedUntil,
       summary,
-      magicCues: cues.length > 0 ? cues : existing?.magicCues ?? [],
+      magicCues: cues.length > 0 ? cues : existingCues,
       messageIds: mergedMsgs.map((m) => m.id),
     };
   }
@@ -745,6 +784,8 @@ async function runFullAccountSync(
           includeSpamTrash: true,
           pageToken,
           signal,
+          accountId,
+          priority: 'background',
         })
       );
 
@@ -752,17 +793,17 @@ async function runFullAccountSync(
 
       const existingCount = countAccountThreads(get().threads, accountId);
 
-      const pageFetched = await fetchThreadsBatched({
+      const pageRes = await fetchThreadsBatched({
         accountId,
         items: listRes.threads,
         format: (idx) =>
           existingCount + idx < FULL_BODY_INITIAL_THRESHOLD &&
-          fetchedNewCount + idx < 100
+          fetchedNewCount + idx < 80
             ? 'full'
             : 'metadata',
         requireFullBody: false,
-        batchSize: 20,
-        concurrency: 5,
+        batchSize: GMAIL_BATCH_SIZE,
+        priority: 'background',
         signal,
         generation,
         getState: get,
@@ -795,9 +836,14 @@ async function runFullAccountSync(
         },
       });
 
-      fetchedNewCount += pageFetched;
+      fetchedNewCount += pageRes.fetchedCount;
 
       if (isSyncCancelled(accountId, generation, get)) break;
+
+      // Preserve current pageToken on rate-limit so remaining page items resume cleanly later.
+      if (pageRes.rateLimited) {
+        break;
+      }
 
       const nextToken = listRes.nextPageToken;
       const complete = !nextToken;
@@ -823,6 +869,13 @@ async function runFullAccountSync(
       if (complete) break;
     }
   } catch (err) {
+    if (
+      err instanceof GmailApiError &&
+      isRateLimitError(err.status, err.message, err.code)
+    ) {
+      // Pause background full sync gracefully under quota limits without alarming banner
+      return;
+    }
     if (
       !(err instanceof Error && err.name === 'AbortError') &&
       !isSyncCancelled(accountId, generation, get)
@@ -871,6 +924,8 @@ export const useMailStore = create<MailStoreState>((set, get) => ({
   syncError: null,
   syncProgress: null,
   viewPageTokens: {},
+  dismissedCueIds: [],
+  dismissedActionItemKeys: [],
 
   async hydrate() {
     if (get().hydrated) return;
@@ -896,6 +951,8 @@ export const useMailStore = create<MailStoreState>((set, get) => ({
           settings: loaded.state.settings,
           notificationSettings: loaded.state.notificationSettings,
           recentSearches: loaded.state.recentSearches,
+          dismissedCueIds: loaded.state.dismissedCueIds ?? [],
+          dismissedActionItemKeys: loaded.state.dismissedActionItemKeys ?? [],
           syncProgress: null,
           loadingBodyThreadIds: {},
           viewPageTokens: {},
@@ -921,6 +978,8 @@ export const useMailStore = create<MailStoreState>((set, get) => ({
           settings: DEFAULT_APP_SETTINGS,
           notificationSettings: DEFAULT_NOTIFICATION_SETTINGS,
           recentSearches: [],
+          dismissedCueIds: [],
+          dismissedActionItemKeys: [],
           syncProgress: null,
           loadingBodyThreadIds: {},
           viewPageTokens: {},
@@ -944,6 +1003,8 @@ export const useMailStore = create<MailStoreState>((set, get) => ({
         settings: DEFAULT_APP_SETTINGS,
         notificationSettings: DEFAULT_NOTIFICATION_SETTINGS,
         recentSearches: [],
+        dismissedCueIds: [],
+        dismissedActionItemKeys: [],
         syncProgress: null,
         loadingBodyThreadIds: {},
         viewPageTokens: {},
@@ -2207,6 +2268,62 @@ export const useMailStore = create<MailStoreState>((set, get) => ({
     persistState(get());
   },
 
+  dismissMagicCue(cueId) {
+    if (!cueId) return;
+    set((s) => {
+      const nextDismissed = s.dismissedCueIds.includes(cueId)
+        ? s.dismissedCueIds
+        : [cueId, ...s.dismissedCueIds].slice(0, 500);
+      const nextThreads: Record<string, EmailThread> = {};
+      for (const [tid, thr] of Object.entries(s.threads)) {
+        const filtered = thr.magicCues.filter((c) => c.id !== cueId);
+        nextThreads[tid] =
+          filtered.length === thr.magicCues.length
+            ? thr
+            : { ...thr, magicCues: filtered };
+      }
+      return {
+        dismissedCueIds: nextDismissed,
+        threads: nextThreads,
+      };
+    });
+    persistState(get());
+  },
+
+  dismissActionItem(actionKey) {
+    if (!actionKey) return;
+    set((s) => ({
+      dismissedActionItemKeys: s.dismissedActionItemKeys.includes(actionKey)
+        ? s.dismissedActionItemKeys
+        : [actionKey, ...s.dismissedActionItemKeys].slice(0, 500),
+    }));
+    persistState(get());
+  },
+
+  restoreDismissedCues() {
+    const state = get();
+    const nextThreads: Record<string, EmailThread> = {};
+    for (const [tid, thr] of Object.entries(state.threads)) {
+      const msgs = thr.messageIds
+        .map((mid) => state.messages[mid])
+        .filter((m): m is EmailMessage => Boolean(m));
+      const reExtracted = msgs.flatMap((m) => aiEngine.extractMagicCues(m));
+      const mergedById = new Map<string, MagicCueEntity>();
+      for (const c of thr.magicCues) mergedById.set(c.id, c);
+      for (const c of reExtracted) mergedById.set(c.id, c);
+      nextThreads[tid] = {
+        ...thr,
+        magicCues: Array.from(mergedById.values()),
+      };
+    }
+    set({
+      dismissedCueIds: [],
+      dismissedActionItemKeys: [],
+      threads: nextThreads,
+    });
+    persistState(get());
+  },
+
   async ingestIncomingMessage(incomingMessage, targetThreadId) {
     const state = get();
     const account =
@@ -2224,7 +2341,10 @@ export const useMailStore = create<MailStoreState>((set, get) => ({
     );
     const processedMsg = filterOutcome.message;
 
-    const extractedCues = aiEngine.extractMagicCues(processedMsg);
+    const extractedCues = filterDismissedCues(
+      aiEngine.extractMagicCues(processedMsg),
+      state.dismissedCueIds
+    );
 
     const threadId = targetThreadId || processedMsg.threadId;
     const existingThread = state.threads[threadId];
@@ -2272,10 +2392,13 @@ export const useMailStore = create<MailStoreState>((set, get) => ({
     };
 
     const existingCueIds = new Set(baseThread.magicCues.map((c) => c.id));
-    const mergedCues = [
-      ...extractedCues,
-      ...baseThread.magicCues.filter((c) => !existingCueIds.has(c.id)),
-    ];
+    const mergedCues = filterDismissedCues(
+      [
+        ...extractedCues,
+        ...baseThread.magicCues.filter((c) => !existingCueIds.has(c.id)),
+      ],
+      state.dismissedCueIds
+    );
 
     const nextThread = syncThreadFromMessages(
       {
@@ -2446,9 +2569,18 @@ export const useMailStore = create<MailStoreState>((set, get) => ({
 
     const nextLabels = state.labels.filter((l) => l.accountId !== accountId);
     const nextThreads: Record<string, EmailThread> = {};
+    const removedThreadIds = new Set<string>();
     for (const [tid, thr] of Object.entries(state.threads)) {
       if (thr.accountId !== accountId) {
         nextThreads[tid] = thr;
+      } else {
+        removedThreadIds.add(tid);
+      }
+    }
+
+    for (const key of Array.from(viewLastSyncedAt.keys())) {
+      if (key.startsWith(`${accountId}:`)) {
+        viewLastSyncedAt.delete(key);
       }
     }
 
@@ -2521,6 +2653,9 @@ export const useMailStore = create<MailStoreState>((set, get) => ({
       loadingBodyThreadIds: nextLoadingBody,
       undoAction: nextUndo,
       viewPageTokens: nextViewPageTokens,
+      dismissedActionItemKeys: state.dismissedActionItemKeys.filter(
+        (k) => !removedThreadIds.has(k.split('::')[0])
+      ),
       syncError: remainingAccounts.length === 0 ? null : state.syncError,
       syncProgress: remainingAccounts.length === 0 ? null : state.syncProgress,
     });
@@ -2597,13 +2732,20 @@ export const useMailStore = create<MailStoreState>((set, get) => ({
         // Step A1: Profile + Labels + Filters
         const [profile, remoteLabels, remoteFilters] = await Promise.all([
           withValidToken(acc.id, get, (token) =>
-            gmailApi.getProfile(token, signal)
+            gmailApi.getProfile(token, signal, {
+              accountId: acc.id,
+              priority: 'foreground',
+            })
           ),
           withValidToken(acc.id, get, (token) =>
-            gmailApi.listLabels(token, acc.id, signal)
+            gmailApi.listLabels(token, acc.id, signal, {
+              priority: 'foreground',
+            })
           ),
           withValidToken(acc.id, get, (token) =>
-            gmailApi.listFilters(token, acc.id, signal)
+            gmailApi.listFilters(token, acc.id, signal, {
+              priority: 'foreground',
+            })
           ).catch(() => null),
         ]);
 
@@ -2630,6 +2772,7 @@ export const useMailStore = create<MailStoreState>((set, get) => ({
         }));
 
         // Step A2: Incremental History sync if we have a saved historyId
+        let historySyncedCleanly = false;
         if (acc.historyId) {
           set({
             syncProgress: {
@@ -2647,6 +2790,8 @@ export const useMailStore = create<MailStoreState>((set, get) => ({
                 gmailApi.listHistory(token, acc.historyId!, {
                   pageToken: histPageToken,
                   signal,
+                  accountId: acc.id,
+                  priority: 'foreground',
                 })
               );
               for (const rec of histRes.history) {
@@ -2676,8 +2821,8 @@ export const useMailStore = create<MailStoreState>((set, get) => ({
                 format: 'full',
                 requireFullBody: true,
                 forceRefetch: true,
-                batchSize: 12,
-                concurrency: 5,
+                batchSize: GMAIL_BATCH_SIZE,
+                priority: 'foreground',
                 signal,
                 generation,
                 getState: get,
@@ -2704,6 +2849,7 @@ export const useMailStore = create<MailStoreState>((set, get) => ({
                 },
               });
             }
+            historySyncedCleanly = true;
           } catch (histErr) {
             // 404 means historyId expired; fall through cleanly to priority list refresh
             if (
@@ -2717,118 +2863,138 @@ export const useMailStore = create<MailStoreState>((set, get) => ({
 
         if (isSyncCancelled(acc.id, generation, get)) continue;
 
-        // Step A3: Priority Views so Primary, Inbox & active mailbox populate immediately
-        const activeView = get().activeView;
-        const activeViewQuery =
-          activeView !== 'PRIMARY' &&
-          activeView !== 'ALL_INBOXES' &&
-          activeView !== 'INBOX' &&
-          activeView !== 'ALL'
-            ? buildGmailListParams(activeView)
-            : null;
+        // Step A3: Priority Views so Primary, Inbox & active mailbox populate on initial or expired-history sync
+        const existingAccountThreads = countAccountThreads(get().threads, acc.id);
+        if (!historySyncedCleanly || existingAccountThreads === 0) {
+          const activeView = get().activeView;
+          const activeViewQuery =
+            activeView !== 'PRIMARY' &&
+            activeView !== 'ALL_INBOXES' &&
+            activeView !== 'INBOX' &&
+            activeView !== 'ALL'
+              ? buildGmailListParams(activeView)
+              : null;
 
-        const [primaryList, inboxList, allList, activeViewList] =
-          await Promise.all([
-            withValidToken(acc.id, get, (token) =>
-              gmailApi.listThreads(token, {
-                labelIds: ['INBOX', 'CATEGORY_PERSONAL'],
-                maxResults: 50,
-                signal,
-              })
-            ),
-            withValidToken(acc.id, get, (token) =>
-              gmailApi.listThreads(token, {
-                labelIds: ['INBOX'],
-                maxResults: 50,
-                signal,
-              })
-            ),
-            withValidToken(acc.id, get, (token) =>
-              gmailApi.listThreads(token, {
-                maxResults: 50,
-                includeSpamTrash: true,
-                signal,
-              })
-            ),
-            activeViewQuery
-              ? withValidToken(acc.id, get, (token) =>
-                  gmailApi.listThreads(token, {
-                    ...activeViewQuery,
-                    maxResults: 50,
-                    signal,
-                  })
-                )
-              : Promise.resolve(null),
-          ]);
+          const [primaryList, inboxList, allList, activeViewList] =
+            await Promise.all([
+              withValidToken(acc.id, get, (token) =>
+                gmailApi.listThreads(token, {
+                  labelIds: ['INBOX', 'CATEGORY_PERSONAL'],
+                  maxResults: 35,
+                  signal,
+                  accountId: acc.id,
+                  priority: 'foreground',
+                })
+              ),
+              withValidToken(acc.id, get, (token) =>
+                gmailApi.listThreads(token, {
+                  labelIds: ['INBOX'],
+                  maxResults: 35,
+                  signal,
+                  accountId: acc.id,
+                  priority: 'foreground',
+                })
+              ),
+              withValidToken(acc.id, get, (token) =>
+                gmailApi.listThreads(token, {
+                  maxResults: 35,
+                  includeSpamTrash: true,
+                  signal,
+                  accountId: acc.id,
+                  priority: 'foreground',
+                })
+              ),
+              activeViewQuery
+                ? withValidToken(acc.id, get, (token) =>
+                    gmailApi.listThreads(token, {
+                      ...activeViewQuery,
+                      maxResults: 35,
+                      signal,
+                      accountId: acc.id,
+                      priority: 'foreground',
+                    })
+                  )
+                : Promise.resolve(null),
+            ]);
 
-        if (isSyncCancelled(acc.id, generation, get)) continue;
+          if (isSyncCancelled(acc.id, generation, get)) continue;
 
-        set((s) => ({
-          viewPageTokens: {
-            ...s.viewPageTokens,
-            [`${acc.id}:PRIMARY`]:
-              primaryList.nextPageToken ?? inboxList.nextPageToken,
-            [`${acc.id}:ALL_INBOXES`]: inboxList.nextPageToken,
-            [`${acc.id}:INBOX`]: inboxList.nextPageToken,
-            [`${acc.id}:ALL`]: allList.nextPageToken,
-            ...(activeViewQuery && activeViewList
-              ? { [`${acc.id}:${activeView}`]: activeViewList.nextPageToken }
-              : {}),
-          },
-        }));
+          const syncedTs = Date.now();
+          viewLastSyncedAt.set(`${acc.id}:PRIMARY`, syncedTs);
+          viewLastSyncedAt.set(`${acc.id}:ALL_INBOXES`, syncedTs);
+          viewLastSyncedAt.set(`${acc.id}:INBOX`, syncedTs);
+          viewLastSyncedAt.set(`${acc.id}:ALL`, syncedTs);
+          if (activeViewQuery) {
+            viewLastSyncedAt.set(`${acc.id}:${activeView}`, syncedTs);
+          }
 
-        const priorityItems = [
-          ...primaryList.threads,
-          ...(activeViewList?.threads ?? []),
-          ...inboxList.threads,
-          ...allList.threads,
-        ];
+          set((s) => ({
+            viewPageTokens: {
+              ...s.viewPageTokens,
+              [`${acc.id}:PRIMARY`]:
+                primaryList.nextPageToken ?? inboxList.nextPageToken,
+              [`${acc.id}:ALL_INBOXES`]: inboxList.nextPageToken,
+              [`${acc.id}:INBOX`]: inboxList.nextPageToken,
+              [`${acc.id}:ALL`]: allList.nextPageToken,
+              ...(activeViewQuery && activeViewList
+                ? { [`${acc.id}:${activeView}`]: activeViewList.nextPageToken }
+                : {}),
+            },
+          }));
 
-        set({
-          syncProgress: {
-            synced: countAccountThreads(get().threads, acc.id),
-            total: profile.threadsTotal,
-            phase: 'Syncing Primary & recent mail…',
-          },
-        });
+          const priorityItems = [
+            ...primaryList.threads,
+            ...(activeViewList?.threads ?? []),
+            ...inboxList.threads,
+            ...allList.threads,
+          ];
 
-        await fetchThreadsBatched({
-          accountId: acc.id,
-          items: priorityItems,
-          format: 'full',
-          requireFullBody: true,
-          batchSize: 12,
-          concurrency: 5,
-          signal,
-          generation,
-          getState: get,
-          onBatch: (fetched, deletedIds) => {
-            if (isSyncCancelled(acc.id, generation, get)) return;
-            set((s) => {
-              const merged = mergeFetchedBatchIntoState(
-                s,
-                fetched,
-                deletedIds,
-                acc.id
-              );
-              return {
-                threads: merged.threads,
-                messages: merged.messages,
-                accounts: s.accounts.map((a) =>
-                  a.id === acc.id
-                    ? { ...a, syncedThreadsCount: merged.syncedThreadsCount }
-                    : a
-                ),
-                syncProgress: {
-                  synced: merged.syncedThreadsCount,
-                  total: profile.threadsTotal,
-                  phase: 'Syncing Primary & recent mail…',
-                },
-              };
-            });
-            persistState(get());
-          },
-        });
+          set({
+            syncProgress: {
+              synced: countAccountThreads(get().threads, acc.id),
+              total: profile.threadsTotal,
+              phase: 'Syncing Primary & recent mail…',
+            },
+          });
+
+          await fetchThreadsBatched({
+            accountId: acc.id,
+            items: priorityItems,
+            format: 'full',
+            requireFullBody: true,
+            batchSize: GMAIL_BATCH_SIZE,
+            priority: 'foreground',
+            signal,
+            generation,
+            getState: get,
+            onBatch: (fetched, deletedIds) => {
+              if (isSyncCancelled(acc.id, generation, get)) return;
+              set((s) => {
+                const merged = mergeFetchedBatchIntoState(
+                  s,
+                  fetched,
+                  deletedIds,
+                  acc.id
+                );
+                return {
+                  threads: merged.threads,
+                  messages: merged.messages,
+                  accounts: s.accounts.map((a) =>
+                    a.id === acc.id
+                      ? { ...a, syncedThreadsCount: merged.syncedThreadsCount }
+                      : a
+                  ),
+                  syncProgress: {
+                    synced: merged.syncedThreadsCount,
+                    total: profile.threadsTotal,
+                    phase: 'Syncing Primary & recent mail…',
+                  },
+                };
+              });
+              persistState(get());
+            },
+          });
+        }
 
         if (isSyncCancelled(acc.id, generation, get)) continue;
 
@@ -2904,14 +3070,25 @@ export const useMailStore = create<MailStoreState>((set, get) => ({
 
     try {
       for (const acc of targetAccounts) {
+        const viewKey = `${acc.id}:${viewId}`;
+        const lastSynced = viewLastSyncedAt.get(viewKey) ?? 0;
+        if (
+          Date.now() - lastSynced < VIEW_SYNC_COOLDOWN_MS &&
+          countAccountThreads(get().threads, acc.id) > 0
+        ) {
+          continue;
+        }
+
         const { generation, signal } = ensureAccountSyncContext(acc.id);
         if (isSyncCancelled(acc.id, generation, get)) continue;
 
         let listRes = await withValidToken(acc.id, get, (token) =>
           gmailApi.listThreads(token, {
             ...queryParams,
-            maxResults: 50,
+            maxResults: 35,
             signal,
+            accountId: acc.id,
+            priority: 'foreground',
           })
         );
 
@@ -2920,18 +3097,21 @@ export const useMailStore = create<MailStoreState>((set, get) => ({
           listRes = await withValidToken(acc.id, get, (token) =>
             gmailApi.listThreads(token, {
               labelIds: ['INBOX'],
-              maxResults: 50,
+              maxResults: 35,
               signal,
+              accountId: acc.id,
+              priority: 'foreground',
             })
           );
         }
 
         if (isSyncCancelled(acc.id, generation, get)) continue;
 
+        viewLastSyncedAt.set(viewKey, Date.now());
         set((s) => ({
           viewPageTokens: {
             ...s.viewPageTokens,
-            [`${acc.id}:${viewId}`]: listRes.nextPageToken,
+            [viewKey]: listRes.nextPageToken,
           },
         }));
 
@@ -2940,8 +3120,8 @@ export const useMailStore = create<MailStoreState>((set, get) => ({
           items: listRes.threads,
           format: (idx) => (idx < 25 ? 'full' : 'metadata'),
           requireFullBody: false,
-          batchSize: 15,
-          concurrency: 5,
+          batchSize: GMAIL_BATCH_SIZE,
+          priority: 'foreground',
           signal,
           generation,
           getState: get,
@@ -3003,9 +3183,11 @@ export const useMailStore = create<MailStoreState>((set, get) => ({
           const listRes = await withValidToken(acc.id, get, (token) =>
             gmailApi.listThreads(token, {
               ...queryParams,
-              maxResults: 50,
+              maxResults: 40,
               pageToken,
               signal,
+              accountId: acc.id,
+              priority: 'foreground',
             })
           );
 
@@ -3023,8 +3205,8 @@ export const useMailStore = create<MailStoreState>((set, get) => ({
             items: listRes.threads,
             format: (idx) => (idx < 25 ? 'full' : 'metadata'),
             requireFullBody: false,
-            batchSize: 15,
-            concurrency: 5,
+            batchSize: GMAIL_BATCH_SIZE,
+            priority: 'foreground',
             signal,
             generation,
             getState: get,
@@ -3094,14 +3276,17 @@ export const useMailStore = create<MailStoreState>((set, get) => ({
 
     try {
       const fullBundle = await withValidToken(account.id, get, (token) =>
-        gmailApi.getThread(token, account.id, threadId, 'full', signal)
+        gmailApi.getThread(
+          token,
+          account.id,
+          threadId,
+          'full',
+          signal,
+          'foreground'
+        )
       );
 
       if (isSyncCancelled(account.id, generation, get)) return;
-
-      const cues = fullBundle.messages.flatMap((m) =>
-        aiEngine.extractMagicCues(m)
-      );
 
       set((s) => {
         const currentThr = s.threads[threadId];
@@ -3112,6 +3297,15 @@ export const useMailStore = create<MailStoreState>((set, get) => ({
         const nextLoading = { ...s.loadingBodyThreadIds };
         delete nextLoading[threadId];
 
+        const cues = filterDismissedCues(
+          fullBundle.messages.flatMap((m) => aiEngine.extractMagicCues(m)),
+          s.dismissedCueIds
+        );
+        const existingCues = filterDismissedCues(
+          currentThr?.magicCues ?? [],
+          s.dismissedCueIds
+        );
+
         return {
           messages: nextMsgs,
           threads: {
@@ -3121,8 +3315,7 @@ export const useMailStore = create<MailStoreState>((set, get) => ({
               isMuted: currentThr?.isMuted ?? false,
               snoozedUntil: currentThr?.snoozedUntil,
               summary: currentThr?.summary,
-              magicCues:
-                cues.length > 0 ? cues : currentThr?.magicCues ?? [],
+              magicCues: cues.length > 0 ? cues : existingCues,
             },
           },
           loadingBodyThreadIds: nextLoading,
@@ -3172,6 +3365,8 @@ export const useMailStore = create<MailStoreState>((set, get) => ({
             maxResults: 40,
             includeSpamTrash,
             signal,
+            accountId: acc.id,
+            priority: 'foreground',
           })
         );
 
@@ -3182,8 +3377,8 @@ export const useMailStore = create<MailStoreState>((set, get) => ({
           items: listRes.threads,
           format: (idx) => (idx < 20 ? 'full' : 'metadata'),
           requireFullBody: false,
-          batchSize: 15,
-          concurrency: 5,
+          batchSize: GMAIL_BATCH_SIZE,
+          priority: 'foreground',
           signal,
           generation,
           getState: get,

@@ -14,9 +14,15 @@ import {
   loadAccountTokens,
   saveAccountTokens,
 } from '@/services/gmail/gmailAuth';
+import {
+  configureGmailQuotaLimiter,
+  resetGmailQuotaLimiter,
+} from '@/services/gmail/gmailApi';
+import { encodeBase64Url } from '@/services/gmail/mimeUtils';
 import { createSeedDataset } from './fixtures/seedData';
 import { SIMULATOR_PRESETS } from './fixtures/simulatorPresets';
 import { DEFAULT_APP_SETTINGS, DEFAULT_NOTIFICATION_SETTINGS } from '@/store/defaults';
+import { makeActionItemKey } from '@/services/ai/localHeuristicEngine';
 import { Account, EmailThread } from '@/types/mail';
 
 function resetStoreEmpty() {
@@ -50,6 +56,8 @@ function resetStoreEmpty() {
     syncError: null,
     syncProgress: null,
     viewPageTokens: {},
+    dismissedCueIds: [],
+    dismissedActionItemKeys: [],
   });
 }
 
@@ -57,6 +65,12 @@ describe('mailStore without demo data & account lifecycle', () => {
   const realFetch = globalThis.fetch;
 
   beforeEach(async () => {
+    resetGmailQuotaLimiter();
+    configureGmailQuotaLimiter({
+      sleepFn: async () => {},
+      minForegroundIntervalMs: 0,
+      minBackgroundIntervalMs: 0,
+    });
     await clearPersistedState();
     resetStoreEmpty();
     globalThis.fetch = vi.fn(async () => {
@@ -68,6 +82,7 @@ describe('mailStore without demo data & account lifecycle', () => {
   });
 
   afterEach(() => {
+    resetGmailQuotaLimiter();
     globalThis.fetch = realFetch;
     vi.restoreAllMocks();
   });
@@ -448,5 +463,135 @@ describe('mailStore without demo data & account lifecycle', () => {
     await useMailStore.getState().hydrate();
     expect(useMailStore.getState().accounts).toEqual([]);
     expect(useMailStore.getState().threads).toEqual({});
+  });
+
+  it('dismissMagicCue and dismissActionItem persist across reloads and survive re-syncs without resurrecting', async () => {
+    const accId = 'acc_cue_user_gmail_com';
+    await saveAccountTokens(accId, { accessToken: 'tok-c', refreshToken: 'ref-c' });
+    const now = Date.now();
+    const acc: Account = {
+      id: accId,
+      email: 'cue.user@gmail.com',
+      displayName: 'cue.user',
+      avatarColor: '#1A73E8',
+      mode: 'oauth',
+      historyId: '100',
+      fullSyncComplete: true,
+    };
+
+    useMailStore.setState({
+      hydrated: true,
+      accounts: [acc],
+      activeAccountId: accId,
+      activeView: 'PRIMARY',
+      threads: {},
+      messages: {},
+    });
+
+    const flightMsg = {
+      id: 'msg_ba178',
+      threadId: 'thr_ba178',
+      accountId: accId,
+      from: { name: 'British Airways', email: 'alerts@ba.com' },
+      to: [{ name: 'Cue User', email: 'cue.user@gmail.com' }],
+      cc: [],
+      bcc: [],
+      subject: 'Your Flight BA 178 Confirmation',
+      snippet: 'Flight BA 178 from LHR to JFK departs Gate B12. Booking ref: XYZ123',
+      bodyText:
+        'Your flight BA 178 from LHR to JFK departs Gate B12. Booking ref: XYZ123. Please check in online by tomorrow.',
+      date: now,
+      labelIds: ['INBOX', 'CATEGORY_PERSONAL', 'UNREAD'],
+      isUnread: true,
+      isStarred: false,
+      isImportant: false,
+      isDraft: false,
+      isSent: false,
+      bodyLoaded: false,
+      attachments: [],
+      headers: {},
+      sizeBytes: 300,
+    };
+
+    await useMailStore.getState().ingestIncomingMessage(flightMsg, 'thr_ba178');
+    const extracted = useMailStore.getState().threads['thr_ba178']?.magicCues ?? [];
+    expect(extracted.length).toBeGreaterThan(0);
+    const cueId = extracted[0].id;
+    const actionKey = makeActionItemKey('thr_ba178', 'Please check in online by tomorrow');
+
+    // Dismiss the cue and an action item
+    useMailStore.getState().dismissMagicCue(cueId);
+    useMailStore.getState().dismissActionItem(actionKey);
+
+    expect(useMailStore.getState().threads['thr_ba178'].magicCues.some((c) => c.id === cueId)).toBe(false);
+    expect(useMailStore.getState().dismissedCueIds).toContain(cueId);
+    expect(useMailStore.getState().dismissedActionItemKeys).toContain(actionKey);
+
+    await flushPersistedState();
+
+    // Mock full-thread fetch & history sync for re-hydration + loadThreadBody re-sync
+    globalThis.fetch = vi.fn(async (input) => {
+      const url = String(input);
+      if (url.endsWith('/profile')) {
+        return new Response(JSON.stringify({ emailAddress: acc.email, messagesTotal: 1, threadsTotal: 1, historyId: '100' }), { status: 200 });
+      }
+      if (url.endsWith('/labels')) {
+        return new Response(JSON.stringify({ labels: [] }), { status: 200 });
+      }
+      if (url.endsWith('/settings/filters')) {
+        return new Response(JSON.stringify({ filter: [] }), { status: 200 });
+      }
+      if (url.includes('/history')) {
+        return new Response(JSON.stringify({ historyId: '100', history: [] }), { status: 200 });
+      }
+      if (url.includes('/threads/thr_ba178')) {
+        return new Response(
+          JSON.stringify({
+            id: 'thr_ba178',
+            historyId: '101',
+            messages: [
+              {
+                id: 'msg_ba178',
+                threadId: 'thr_ba178',
+                labelIds: ['INBOX', 'CATEGORY_PERSONAL'],
+                snippet: flightMsg.snippet,
+                internalDate: String(now),
+                payload: {
+                  mimeType: 'text/plain',
+                  headers: [
+                    { name: 'From', value: 'British Airways <alerts@ba.com>' },
+                    { name: 'To', value: acc.email },
+                    { name: 'Subject', value: flightMsg.subject },
+                  ],
+                  body: { data: encodeBase64Url(flightMsg.bodyText) },
+                },
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response('{}', { status: 200 });
+    }) as typeof fetch;
+
+    // Reload from persisted v2 state
+    resetStoreEmpty();
+    await useMailStore.getState().hydrate();
+    expect(useMailStore.getState().dismissedCueIds).toContain(cueId);
+    expect(useMailStore.getState().dismissedActionItemKeys).toContain(actionKey);
+    expect(useMailStore.getState().threads['thr_ba178'].magicCues.some((c) => c.id === cueId)).toBe(false);
+
+    // Re-sync thread body and re-ingest same message -> dismissed cue must NOT resurrect
+    await useMailStore.getState().loadThreadBody('thr_ba178');
+    expect(useMailStore.getState().threads['thr_ba178'].magicCues.some((c) => c.id === cueId)).toBe(false);
+
+    await useMailStore.getState().ingestIncomingMessage(flightMsg, 'thr_ba178');
+    expect(useMailStore.getState().threads['thr_ba178'].magicCues.some((c) => c.id === cueId)).toBe(false);
+
+    // Restoring dismissed cues brings the extracted cue back immediately
+    useMailStore.getState().restoreDismissedCues();
+    expect(useMailStore.getState().dismissedCueIds).toEqual([]);
+    expect(useMailStore.getState().dismissedActionItemKeys).toEqual([]);
+    expect(useMailStore.getState().threads['thr_ba178'].magicCues.some((c) => c.id === cueId)).toBe(true);
   });
 });

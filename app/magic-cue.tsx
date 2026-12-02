@@ -12,7 +12,11 @@ import { MaterialIcons } from '@expo/vector-icons';
 import * as Clipboard from 'expo-clipboard';
 import { useMailStore } from '@/store/mailStore';
 import { useTheme } from '@/theme/useTheme';
-import { MagicCueEntity, MagicCueType } from '@/types/mail';
+import {
+  extractActionItemsLocally,
+  makeActionItemKey,
+} from '@/services/ai/localHeuristicEngine';
+import { EmailMessage, MagicCueEntity, MagicCueType } from '@/types/mail';
 
 interface CueSection {
   title: string;
@@ -32,7 +36,15 @@ export default function MagicCueHubScreen() {
   const router = useRouter();
   const theme = useTheme();
   const threadsMap = useMailStore((s) => s.threads);
+  const messagesMap = useMailStore((s) => s.messages);
+  const dismissedCueIds = useMailStore((s) => s.dismissedCueIds);
+  const dismissedActionItemKeys = useMailStore(
+    (s) => s.dismissedActionItemKeys
+  );
   const aiCapabilities = useMailStore((s) => s.aiCapabilities);
+  const dismissMagicCue = useMailStore((s) => s.dismissMagicCue);
+  const dismissActionItem = useMailStore((s) => s.dismissActionItem);
+  const restoreDismissedCues = useMailStore((s) => s.restoreDismissedCues);
   const [copiedId, setCopiedId] = React.useState<string | null>(null);
 
   const activeThreads = React.useMemo(
@@ -46,23 +58,64 @@ export default function MagicCueHubScreen() {
   );
 
   const allCues = React.useMemo(() => {
+    const dismissedSet = new Set(dismissedCueIds);
     const list: MagicCueEntity[] = [];
     for (const t of activeThreads) {
-      list.push(...t.magicCues);
+      for (const cue of t.magicCues) {
+        if (!dismissedSet.has(cue.id)) {
+          list.push(cue);
+        }
+      }
     }
     return list.sort((a, b) => b.extractedAt - a.extractedAt);
-  }, [activeThreads]);
+  }, [activeThreads, dismissedCueIds]);
 
   const actionItems = React.useMemo(() => {
-    const items: Array<{ threadId: string; subject: string; text: string }> = [];
+    const dismissedSet = new Set(dismissedActionItemKeys);
+    const seenKeys = new Set<string>();
+    const items: Array<{
+      key: string;
+      threadId: string;
+      subject: string;
+      text: string;
+    }> = [];
+
+    const fallbackInboxIds = new Set(
+      activeThreads
+        .slice(0, 60)
+        .filter(
+          (t) =>
+            t.labelIds.includes('INBOX') &&
+            !t.labelIds.includes('CATEGORY_PROMOTIONS')
+        )
+        .map((t) => t.id)
+    );
+
     for (const t of activeThreads) {
-      if (!t.summary?.actionItems?.length) continue;
-      for (const act of t.summary.actionItems) {
-        items.push({ threadId: t.id, subject: t.subject, text: act });
+      let rawTexts: string[] = [];
+      if (t.summary?.actionItems?.length) {
+        rawTexts = t.summary.actionItems;
+      } else if (fallbackInboxIds.has(t.id)) {
+        const threadMsgs = t.messageIds
+          .map((mid) => messagesMap[mid])
+          .filter((m): m is EmailMessage => Boolean(m));
+        if (threadMsgs.length > 0) {
+          rawTexts = extractActionItemsLocally(threadMsgs, 2);
+        }
+      }
+
+      for (const act of rawTexts) {
+        const key = makeActionItemKey(t.id, act);
+        if (dismissedSet.has(key) || seenKeys.has(key)) continue;
+        seenKeys.add(key);
+        items.push({ key, threadId: t.id, subject: t.subject, text: act });
       }
     }
     return items;
-  }, [activeThreads]);
+  }, [activeThreads, messagesMap, dismissedActionItemKeys]);
+
+  const dismissedCount =
+    dismissedCueIds.length + dismissedActionItemKeys.length;
 
   const handleCopy = async (id: string, value: string) => {
     await Clipboard.setStringAsync(value);
@@ -109,6 +162,58 @@ export default function MagicCueHubScreen() {
           </Text>
         </View>
 
+        {actionItems.length > 0 && (
+          <View style={styles.section}>
+            <View style={styles.sectionHeader}>
+              <MaterialIcons
+                name="check-circle-outline"
+                size={16}
+                color={theme.warning}
+              />
+              <Text style={[styles.sectionTitle, { color: theme.textMuted }]}>
+                ACTION ITEMS
+              </Text>
+            </View>
+
+            {actionItems.map((act) => (
+              <Pressable
+                key={act.key}
+                onPress={() => router.push(`/thread/${act.threadId}`)}
+                style={[
+                  styles.card,
+                  { backgroundColor: theme.surface, borderColor: theme.border },
+                ]}
+              >
+                <View style={styles.cardTop}>
+                  <Text
+                    style={[styles.cardTitle, { color: theme.textPrimary }]}
+                  >
+                    {act.text}
+                  </Text>
+                  <Pressable
+                    onPress={(e) => {
+                      e.stopPropagation();
+                      dismissActionItem(act.key);
+                    }}
+                    hitSlop={10}
+                    accessibilityLabel="Dismiss action item"
+                    style={styles.dismissBtn}
+                  >
+                    <MaterialIcons
+                      name="close"
+                      size={16}
+                      color={theme.textMuted}
+                    />
+                  </Pressable>
+                </View>
+                <Text style={[styles.sourceText, { color: theme.textMuted }]}>
+                  Thread: {act.subject}
+                </Text>
+              </Pressable>
+            ))}
+          </View>
+        )}
+
         {SECTIONS.map((sec) => {
           const items = allCues.filter((c) => sec.types.includes(c.type));
           if (items.length === 0) return null;
@@ -144,31 +249,48 @@ export default function MagicCueHubScreen() {
                     >
                       {cue.title}
                     </Text>
-                    {cue.statusBadge && (
-                      <View
-                        style={[
-                          styles.badge,
-                          {
-                            backgroundColor: cue.isUrgent
-                              ? theme.warningContainer
-                              : theme.primaryContainer,
-                          },
-                        ]}
-                      >
-                        <Text
+                    <View style={styles.cardTopRight}>
+                      {cue.statusBadge && (
+                        <View
                           style={[
-                            styles.badgeText,
+                            styles.badge,
                             {
-                              color: cue.isUrgent
-                                ? theme.warning
-                                : theme.onPrimaryContainer,
+                              backgroundColor: cue.isUrgent
+                                ? theme.warningContainer
+                                : theme.primaryContainer,
                             },
                           ]}
                         >
-                          {cue.statusBadge}
-                        </Text>
-                      </View>
-                    )}
+                          <Text
+                            style={[
+                              styles.badgeText,
+                              {
+                                color: cue.isUrgent
+                                  ? theme.warning
+                                  : theme.onPrimaryContainer,
+                              },
+                            ]}
+                          >
+                            {cue.statusBadge}
+                          </Text>
+                        </View>
+                      )}
+                      <Pressable
+                        onPress={(e) => {
+                          e.stopPropagation();
+                          dismissMagicCue(cue.id);
+                        }}
+                        hitSlop={10}
+                        accessibilityLabel="Dismiss Magic Cue"
+                        style={styles.dismissBtn}
+                      >
+                        <MaterialIcons
+                          name="close"
+                          size={16}
+                          color={theme.textMuted}
+                        />
+                      </Pressable>
+                    </View>
                   </View>
 
                   <Text
@@ -214,37 +336,49 @@ export default function MagicCueHubScreen() {
           );
         })}
 
-        {actionItems.length > 0 && (
-          <View style={styles.section}>
-            <View style={styles.sectionHeader}>
-              <MaterialIcons
-                name="check-circle-outline"
-                size={16}
-                color={theme.warning}
-              />
-              <Text style={[styles.sectionTitle, { color: theme.textMuted }]}>
-                EXTRACTED ACTION ITEMS
-              </Text>
-            </View>
-
-            {actionItems.map((act, idx) => (
-              <Pressable
-                key={`${act.threadId}_${idx}`}
-                onPress={() => router.push(`/thread/${act.threadId}`)}
-                style={[
-                  styles.card,
-                  { backgroundColor: theme.surface, borderColor: theme.border },
-                ]}
-              >
-                <Text style={[styles.cardTitle, { color: theme.textPrimary }]}>
-                  {act.text}
-                </Text>
-                <Text style={[styles.sourceText, { color: theme.textMuted }]}>
-                  Thread: {act.subject}
-                </Text>
-              </Pressable>
-            ))}
+        {actionItems.length === 0 && allCues.length === 0 && (
+          <View
+            style={[
+              styles.emptyCard,
+              { backgroundColor: theme.surface, borderColor: theme.border },
+            ]}
+          >
+            <MaterialIcons
+              name="done-all"
+              size={28}
+              color={theme.cueAccent}
+            />
+            <Text style={[styles.emptyTitle, { color: theme.textPrimary }]}>
+              You're all caught up
+            </Text>
+            <Text style={[styles.emptySub, { color: theme.textMuted }]}>
+              No active Magic Cues or action items right now. New flights,
+              packages, 2FA codes, bills, and follow-ups will appear here
+              automatically.
+            </Text>
           </View>
+        )}
+
+        {dismissedCount > 0 && (
+          <Pressable
+            onPress={restoreDismissedCues}
+            style={[
+              styles.restoreBtn,
+              {
+                backgroundColor: theme.surfaceVariant,
+                borderColor: theme.border,
+              },
+            ]}
+          >
+            <MaterialIcons
+              name="restore"
+              size={16}
+              color={theme.textSecondary}
+            />
+            <Text style={[styles.restoreText, { color: theme.textSecondary }]}>
+              Restore dismissed items ({dismissedCount})
+            </Text>
+          </Pressable>
         )}
       </ScrollView>
     </SafeAreaView>
@@ -282,9 +416,18 @@ const styles = StyleSheet.create({
   },
   cardTop: {
     flexDirection: 'row',
-    alignItems: 'center',
+    alignItems: 'flex-start',
     justifyContent: 'space-between',
     gap: 8,
+  },
+  cardTopRight: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  dismissBtn: {
+    padding: 2,
+    borderRadius: 8,
   },
   cardTitle: { flex: 1, fontSize: 15, fontWeight: '700' },
   cardSub: { fontSize: 13, lineHeight: 18 },
@@ -306,4 +449,26 @@ const styles = StyleSheet.create({
     borderRadius: 8,
   },
   copyText: { fontSize: 11, fontWeight: '700' },
+  emptyCard: {
+    borderRadius: 14,
+    borderWidth: 1,
+    padding: 20,
+    alignItems: 'center',
+    gap: 6,
+  },
+  emptyTitle: { fontSize: 15, fontWeight: '700', marginTop: 2 },
+  emptySub: { fontSize: 13, lineHeight: 18, textAlign: 'center' },
+  restoreBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    alignSelf: 'center',
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+    borderRadius: 10,
+    borderWidth: 1,
+    marginTop: 4,
+  },
+  restoreText: { fontSize: 12, fontWeight: '600' },
 });

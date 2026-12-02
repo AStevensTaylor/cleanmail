@@ -64,6 +64,8 @@ export interface PersistedMailState {
   settings: AppSettings;
   notificationSettings: NotificationSettings;
   recentSearches: string[];
+  dismissedCueIds?: string[];
+  dismissedActionItemKeys?: string[];
 }
 
 interface PersistedMetaV2 {
@@ -82,6 +84,8 @@ interface PersistedMetaV2 {
   settings: AppSettings;
   notificationSettings: NotificationSettings;
   recentSearches: string[];
+  dismissedCueIds?: string[];
+  dismissedActionItemKeys?: string[];
 }
 
 function sanitizeMessageForDisk(msg: EmailMessage): EmailMessage {
@@ -314,6 +318,16 @@ export function stripLegacyDemoData(
       recentSearches: Array.isArray(parsed.recentSearches)
         ? parsed.recentSearches.slice(0, 12)
         : [],
+      dismissedCueIds: Array.isArray(parsed.dismissedCueIds)
+        ? parsed.dismissedCueIds
+            .filter((id): id is string => typeof id === 'string' && id.length > 0)
+            .slice(0, 500)
+        : [],
+      dismissedActionItemKeys: Array.isArray(parsed.dismissedActionItemKeys)
+        ? parsed.dismissedActionItemKeys
+            .filter((k): k is string => typeof k === 'string' && k.length > 0)
+            .slice(0, 500)
+        : [],
     },
   };
 }
@@ -362,6 +376,8 @@ async function writeStateNow(state: PersistedMailState): Promise<void> {
     settings: state.settings,
     notificationSettings: state.notificationSettings,
     recentSearches: state.recentSearches.slice(0, 12),
+    dismissedCueIds: (state.dismissedCueIds ?? []).slice(0, 500),
+    dismissedActionItemKeys: (state.dismissedActionItemKeys ?? []).slice(0, 500),
   };
 
   await storageAdapter.setItem(V2_META_KEY, JSON.stringify(meta));
@@ -469,6 +485,8 @@ export async function loadPersistedState(): Promise<{
       settings: meta.settings,
       notificationSettings: meta.notificationSettings,
       recentSearches: meta.recentSearches,
+      dismissedCueIds: meta.dismissedCueIds,
+      dismissedActionItemKeys: meta.dismissedActionItemKeys,
     });
 
     if (removedDemoData) {

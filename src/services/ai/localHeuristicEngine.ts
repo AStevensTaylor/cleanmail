@@ -55,6 +55,45 @@ function isActionSentence(sentence: string): boolean {
   );
 }
 
+/** Builds a normalized deduplication key for a thread action item. */
+export function makeActionItemKey(threadId: string, text: string): string {
+  return `${threadId}::${text.trim().toLowerCase().replace(/\s+/g, ' ')}`;
+}
+
+/** Extracts concise action-item sentences locally from a thread's messages. */
+export function extractActionItemsLocally(
+  messages: EmailMessage[],
+  maxItems = 3
+): string[] {
+  const sorted = [...messages].sort((a, b) => a.date - b.date);
+  const actionItems: string[] = [];
+
+  for (const m of sorted) {
+    const body = stripQuotedTextAndSignatures(m.bodyText || m.snippet || '');
+    const sentences = splitSentences(body);
+    for (const s of sentences) {
+      const clean = s.replace(/\s+/g, ' ').trim();
+      if (clean.length > 220) continue;
+      if (isActionSentence(clean)) {
+        const normalizedAction = clean.replace(/[.]+$/, '');
+        if (
+          normalizedAction &&
+          !actionItems.some(
+            (a) => a.toLowerCase() === normalizedAction.toLowerCase()
+          )
+        ) {
+          actionItems.push(normalizedAction);
+          if (actionItems.length >= maxItems) {
+            return actionItems;
+          }
+        }
+      }
+    }
+  }
+
+  return actionItems;
+}
+
 function isUrgentText(text: string): boolean {
   return /\b(urgent|asap|immediately|critical|outage|incident|overdue|payment failed|delayed|gate change|security alert|suspicious|unauthorized|expires? in)\b/i.test(
     text

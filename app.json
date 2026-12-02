@@ -2,7 +2,7 @@
   "expo": {
     "name": "CleanMail",
     "slug": "cleanmail",
-    "version": "1.0.3",
+    "version": "1.0.4",
     "orientation": "portrait",
     "icon": "./assets/icon.png",
     "scheme": "cleanmail",
@@ -13,7 +13,7 @@
     },
     "android": {
       "package": "com.cleanmail.app",
-      "versionCode": 4,
+      "versionCode": 5,
       "adaptiveIcon": {
         "backgroundColor": "#F4F4F0",
         "foregroundImage": "./assets/adaptive-icon.png"

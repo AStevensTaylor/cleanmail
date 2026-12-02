@@ -54,6 +54,7 @@ export default function ThreadDetailScreen() {
   const cancelScheduledSend = useMailStore((s) => s.cancelScheduledSend);
   const summarizeThread = useMailStore((s) => s.summarizeThread);
   const loadThreadBody = useMailStore((s) => s.loadThreadBody);
+  const dismissMagicCue = useMailStore((s) => s.dismissMagicCue);
 
   const thread = id ? threads[id] : undefined;
   const threadMessages: EmailMessage[] = React.useMemo(() => {
@@ -455,6 +456,7 @@ export default function ThreadDetailScreen() {
             onOpenSourceThread={(sourceId) =>
               router.push(`/thread/${sourceId}`)
             }
+            onDismissCue={dismissMagicCue}
           />
         )}
 

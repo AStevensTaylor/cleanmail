@@ -5,8 +5,14 @@ import {
   encodeBase64Url,
 } from '@/services/gmail/mimeUtils';
 import {
+  buildMultipartBatchBody,
+  configureGmailQuotaLimiter,
+  GmailQuotaLimiter,
+  isRateLimitError,
   mapGmailMessageResource,
   mapGmailThreadResource,
+  parseMultipartBatchResponse,
+  resetGmailQuotaLimiter,
 } from '@/services/gmail/gmailApi';
 import { threadMatchesMailboxView } from '@/services/labels/labelUtils';
 import { DEFAULT_APP_SETTINGS, DEFAULT_NOTIFICATION_SETTINGS } from '@/store/defaults';
@@ -63,6 +69,12 @@ describe('Gmail sync, Primary mailbox matching & pagination', () => {
   };
 
   beforeEach(async () => {
+    resetGmailQuotaLimiter();
+    configureGmailQuotaLimiter({
+      sleepFn: async () => {},
+      minForegroundIntervalMs: 0,
+      minBackgroundIntervalMs: 0,
+    });
     await clearPersistedState();
     await saveAccountTokens(testAccount.id, {
       accessToken: 'tok-valid',
@@ -88,10 +100,13 @@ describe('Gmail sync, Primary mailbox matching & pagination', () => {
       syncError: null,
       syncProgress: null,
       viewPageTokens: {},
+      dismissedCueIds: [],
+      dismissedActionItemKeys: [],
     });
   });
 
   afterEach(() => {
+    resetGmailQuotaLimiter();
     globalThis.fetch = realFetch;
     vi.restoreAllMocks();
   });
@@ -170,10 +185,96 @@ describe('Gmail sync, Primary mailbox matching & pagination', () => {
     const spamStub = { id: 'spam_1', historyId: 'hspam_1' };
 
     const getThreadCalls: Array<{ id: string; format: string }> = [];
+    let batchHttpCalls = 0;
     let rateLimitedOnce = false;
 
-    globalThis.fetch = vi.fn(async (input) => {
+    const buildThreadJson = (tid: string) => {
+      if (tid === 'pri_1') {
+        return makeGmailThreadPayload({
+          id: 'pri_1',
+          historyId: 'hpri_1',
+          subject: 'Important Person Email',
+          snippet: 'Hey, are we still on for coffee?',
+          bodyText: 'Hey, are we still on for coffee tomorrow?',
+          labelIds: ['INBOX', 'CATEGORY_PERSONAL', 'UNREAD'],
+        });
+      }
+      if (tid === 'spam_1') {
+        return makeGmailThreadPayload({
+          id: 'spam_1',
+          historyId: 'hspam_1',
+          subject: 'Spam message',
+          snippet: 'Buy now',
+          labelIds: ['SPAM'],
+        });
+      }
+      return makeGmailThreadPayload({
+        id: tid,
+        historyId: `hp_${tid.replace('promo_', '')}`,
+        subject: `Promo ${tid}`,
+        snippet: 'Sale today',
+        labelIds: ['INBOX', 'CATEGORY_PROMOTIONS'],
+      });
+    };
+
+    globalThis.fetch = vi.fn(async (input, init) => {
       const url = String(input);
+      if (url === 'https://gmail.googleapis.com/batch/gmail/v1') {
+        batchHttpCalls += 1;
+        const rawReq = String(init?.body ?? '');
+        const respBoundary = 'batch_resp_test';
+        const partBlocks: string[] = [];
+        const sectionMatches = rawReq.split(/--cleanmail_batch_[^\r\n]+/);
+
+        for (const sec of sectionMatches) {
+          const cidMatch = sec.match(/Content-ID:\s*<item_(\d+)>/i);
+          const pathMatch = sec.match(/GET\s+\/gmail\/v1\/users\/me\/threads\/([^?\s]+)\?([^\s]+)/i);
+          if (!cidMatch || !pathMatch) continue;
+          const idx = cidMatch[1];
+          const tid = decodeURIComponent(pathMatch[1]);
+          const qs = new URLSearchParams(pathMatch[2]);
+          const fmt = qs.get('format') || 'full';
+          getThreadCalls.push({ id: tid, format: fmt });
+
+          if (tid === 'pri_1' && !rateLimitedOnce) {
+            rateLimitedOnce = true;
+            partBlocks.push(
+              [
+                `--${respBoundary}`,
+                'Content-Type: application/http',
+                `Content-ID: <response-item_${idx}>`,
+                '',
+                'HTTP/1.1 429 Too Many Requests',
+                'Retry-After: 0',
+                'Content-Type: application/json; charset=UTF-8',
+                '',
+                JSON.stringify({ error: { message: 'Quota exceeded for quota metric' } }),
+              ].join('\r\n')
+            );
+            continue;
+          }
+
+          partBlocks.push(
+            [
+              `--${respBoundary}`,
+              'Content-Type: application/http',
+              `Content-ID: <response-item_${idx}>`,
+              '',
+              'HTTP/1.1 200 OK',
+              'Content-Type: application/json; charset=UTF-8',
+              '',
+              JSON.stringify(buildThreadJson(tid)),
+            ].join('\r\n')
+          );
+        }
+
+        return new Response(`${partBlocks.join('\r\n')}\r\n--${respBoundary}--\r\n`, {
+          status: 200,
+          headers: {
+            'Content-Type': `multipart/mixed; boundary="${respBoundary}"`,
+          },
+        });
+      }
       if (url.endsWith('/profile')) {
         return new Response(
           JSON.stringify({
@@ -232,56 +333,7 @@ describe('Gmail sync, Primary mailbox matching & pagination', () => {
         const fmt = qs.get('format') || 'full';
         getThreadCalls.push({ id: tid, format: fmt });
 
-        // Simulate transient HTTP 429 on first fetch of pri_1 to verify retry recovery
-        if (tid === 'pri_1' && !rateLimitedOnce) {
-          rateLimitedOnce = true;
-          return new Response(JSON.stringify({ error: { message: 'Rate limited' } }), {
-            status: 429,
-            headers: { 'Retry-After': '0' },
-          });
-        }
-
-        if (tid === 'pri_1') {
-          return new Response(
-            JSON.stringify(
-              makeGmailThreadPayload({
-                id: 'pri_1',
-                historyId: 'hpri_1',
-                subject: 'Important Person Email',
-                snippet: 'Hey, are we still on for coffee?',
-                bodyText: 'Hey, are we still on for coffee tomorrow?',
-                labelIds: ['INBOX', 'CATEGORY_PERSONAL', 'UNREAD'],
-              })
-            ),
-            { status: 200 }
-          );
-        }
-        if (tid === 'spam_1') {
-          return new Response(
-            JSON.stringify(
-              makeGmailThreadPayload({
-                id: 'spam_1',
-                historyId: 'hspam_1',
-                subject: 'Spam message',
-                snippet: 'Buy now',
-                labelIds: ['SPAM'],
-              })
-            ),
-            { status: 200 }
-          );
-        }
-        return new Response(
-          JSON.stringify(
-            makeGmailThreadPayload({
-              id: tid,
-              historyId: `hp_${tid.replace('promo_', '')}`,
-              subject: `Promo ${tid}`,
-              snippet: 'Sale today',
-              labelIds: ['INBOX', 'CATEGORY_PROMOTIONS'],
-            })
-          ),
-          { status: 200 }
-        );
+        return new Response(JSON.stringify(buildThreadJson(tid)), { status: 200 });
       }
       return new Response('{}', { status: 404 });
     }) as typeof fetch;
@@ -306,6 +358,9 @@ describe('Gmail sync, Primary mailbox matching & pagination', () => {
     expect(state.threads['spam_1']?.labelIds).toContain('SPAM');
     expect(Object.keys(state.threads).length).toBe(32);
     expect(state.accounts[0].historyId).toBe('2000');
+    // Verify multiple threads were fetched via far fewer multipart batch HTTP calls
+    expect(batchHttpCalls).toBeGreaterThan(0);
+    expect(batchHttpCalls).toBeLessThanOrEqual(6);
 
     // Second sync with unchanged historyId should not re-fetch pri_1 or spam_1
     const countBeforeSecondSync = getThreadCalls.length;
@@ -526,5 +581,131 @@ describe('Gmail sync, Primary mailbox matching & pagination', () => {
     expect(state.messages['m_del']).toBeUndefined();
     expect(state.threads['thr_new']?.subject).toBe('Fresh Arrival');
     expect(state.accounts[0].historyId).toBe('600');
+  });
+
+  it('builds and parses multipart/mixed batch requests & responses (200, 404, 429, 403 quota)', () => {
+    const reqBody = buildMultipartBatchBody(
+      [
+        { id: 't1', format: 'full' },
+        { id: 't2', format: 'metadata' },
+        { id: 't3', format: 'full' },
+      ],
+      'test_boundary_123'
+    );
+    expect(reqBody).toContain('--test_boundary_123');
+    expect(reqBody).toContain('Content-ID: <item_0>');
+    expect(reqBody).toContain('GET /gmail/v1/users/me/threads/t1?format=full HTTP/1.1');
+    expect(reqBody).toContain('GET /gmail/v1/users/me/threads/t2?format=metadata');
+    expect(reqBody).toContain('--test_boundary_123--');
+
+    const respText = [
+      '--batch_google_xyz',
+      'Content-Type: application/http',
+      'Content-ID: <response-item_0>',
+      '',
+      'HTTP/1.1 200 OK',
+      'Content-Type: application/json',
+      '',
+      JSON.stringify({ id: 't1', messages: [] }),
+      '--batch_google_xyz',
+      'Content-Type: application/http',
+      'Content-ID: <response-item_1>',
+      '',
+      'HTTP/1.1 404 Not Found',
+      'Content-Type: application/json',
+      '',
+      JSON.stringify({ error: { message: 'Requested entity was not found.' } }),
+      '--batch_google_xyz',
+      'Content-Type: application/http',
+      'Content-ID: <response-item_2>',
+      '',
+      'HTTP/1.1 403 Forbidden',
+      'Retry-After: 12',
+      'Content-Type: application/json',
+      '',
+      JSON.stringify({
+        error: {
+          message: 'Quota exceeded for quota metric Queries and limit Queries per minute per user',
+          status: 'RESOURCE_EXHAUSTED',
+        },
+      }),
+      '--batch_google_xyz--',
+      '',
+    ].join('\r\n');
+
+    const parts = parseMultipartBatchResponse(
+      respText,
+      'multipart/mixed; boundary="batch_google_xyz"'
+    );
+    expect(parts.length).toBe(3);
+    expect(parts[0]).toMatchObject({ index: 0, status: 200 });
+    expect(JSON.parse(parts[0].body).id).toBe('t1');
+    expect(parts[1]).toMatchObject({ index: 1, status: 404 });
+    expect(parts[2]).toMatchObject({
+      index: 2,
+      status: 403,
+      headers: expect.objectContaining({ 'retry-after': '12' }),
+    });
+    expect(
+      isRateLimitError(
+        403,
+        'Quota exceeded for quota metric Queries per minute per user'
+      )
+    ).toBe(true);
+    expect(isRateLimitError(403, 'Insufficient Permission')).toBe(false);
+  });
+
+  it('GmailQuotaLimiter enforces per-minute budget, foreground reserve, and 429 cooldowns', async () => {
+    let fakeNow = 10_000;
+    const sleeps: number[] = [];
+
+    const limiter = new GmailQuotaLimiter({
+      windowMs: 60_000,
+      maxUnitsPerWindow: 500,
+      backgroundReserveUnits: 200,
+      minBackgroundIntervalMs: 1_000,
+      minForegroundIntervalMs: 50,
+      nowFn: () => fakeNow,
+      sleepFn: async (ms) => {
+        sleeps.push(ms);
+        fakeNow += ms;
+      },
+    });
+
+    // Background effective budget is 500 - 200 = 300
+    await limiter.acquire('acc_q', 200, 'background');
+    expect(sleeps).toEqual([]);
+
+    // Next background call waits at least minBackgroundIntervalMs (1000ms)
+    await limiter.acquire('acc_q', 100, 'background');
+    expect(sleeps[sleeps.length - 1]).toBe(1_000);
+
+    // Total used in window is now 300; another background call exceeds 300 effective budget and waits until window expires
+    await limiter.acquire('acc_q', 100, 'background');
+    expect(sleeps.some((s) => s > 50_000)).toBe(true);
+
+    // Foreground can still use up to maxUnitsPerWindow (500) even when background budget is tight
+    const fgLimiter = new GmailQuotaLimiter({
+      windowMs: 60_000,
+      maxUnitsPerWindow: 500,
+      backgroundReserveUnits: 200,
+      minBackgroundIntervalMs: 1_000,
+      minForegroundIntervalMs: 0,
+      nowFn: () => fakeNow,
+      sleepFn: async (ms) => {
+        sleeps.push(ms);
+        fakeNow += ms;
+      },
+    });
+    sleeps.length = 0;
+    await fgLimiter.acquire('acc_q', 300, 'background');
+    await fgLimiter.acquire('acc_q', 150, 'foreground');
+    expect(sleeps).toEqual([]);
+
+    // Recording a rate limit enforces cooldown before the next request proceeds
+    const cd = fgLimiter.recordRateLimit('acc_q', null);
+    expect(cd).toBe(15_000);
+    await fgLimiter.acquire('acc_q', 10, 'foreground');
+    expect(sleeps[sleeps.length - 1]).toBe(15_000);
   });
 });

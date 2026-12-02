@@ -10,6 +10,7 @@ interface MagicCueCardProps {
   crossEmailSuggestions: MagicCueSuggestion[];
   onInsertReplyText?: (text: string) => void;
   onOpenSourceThread?: (threadId: string) => void;
+  onDismissCue?: (cueId: string) => void;
 }
 
 function getCueIcon(type: MagicCueType): keyof typeof MaterialIcons.glyphMap {
@@ -38,6 +39,7 @@ export function MagicCueCard({
   crossEmailSuggestions,
   onInsertReplyText,
   onOpenSourceThread,
+  onDismissCue,
 }: MagicCueCardProps) {
   const theme = useTheme();
   const [copiedId, setCopiedId] = React.useState<string | null>(null);
@@ -125,6 +127,16 @@ export function MagicCueCard({
                 {cue.subtitle}
               </Text>
             </View>
+            {onDismissCue && (
+              <Pressable
+                onPress={() => onDismissCue(cue.id)}
+                hitSlop={8}
+                accessibilityLabel="Dismiss Magic Cue"
+                style={styles.dismissBtn}
+              >
+                <MaterialIcons name="close" size={16} color={theme.textMuted} />
+              </Pressable>
+            )}
           </View>
 
           {cue.copyValue && (
@@ -191,6 +203,16 @@ export function MagicCueCard({
                 {sug.entity.subtitle}
               </Text>
             </View>
+            {onDismissCue && (
+              <Pressable
+                onPress={() => onDismissCue(sug.entity.id)}
+                hitSlop={8}
+                accessibilityLabel="Dismiss Magic Cue suggestion"
+                style={styles.dismissBtn}
+              >
+                <MaterialIcons name="close" size={16} color={theme.textMuted} />
+              </Pressable>
+            )}
           </View>
 
           <View style={styles.actionRow}>
@@ -322,5 +344,9 @@ const styles = StyleSheet.create({
   actionBtnText: {
     fontSize: 12,
     fontWeight: '700',
+  },
+  dismissBtn: {
+    padding: 2,
+    borderRadius: 8,
   },
 });

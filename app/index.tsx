@@ -319,6 +319,10 @@ export default function MailboxScreen() {
           <FlatList
             data={displayedThreads}
             keyExtractor={(item) => item.id}
+            initialNumToRender={16}
+            maxToRenderPerBatch={10}
+            windowSize={9}
+            keyboardDismissMode="on-drag"
             onEndReached={() => {
               if (!isSearching && accounts.length > 0) {
                 void loadMoreForActiveView();
