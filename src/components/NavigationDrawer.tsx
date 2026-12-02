@@ -12,6 +12,7 @@ import { MaterialIcons } from '@expo/vector-icons';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useMailStore } from '@/store/mailStore';
 import { useTheme } from '@/theme/useTheme';
+import { CleanMailLogo } from '@/components/CleanMailLogo';
 import {
   buildLabelTree,
   computeUnreadCounts,
@@ -264,9 +265,7 @@ export function NavigationDrawer({
       ]}
     >
       <View style={styles.brandHeader}>
-        <View style={[styles.brandLogo, { backgroundColor: theme.primary }]}>
-          <MaterialIcons name="mail-outline" size={20} color={theme.onPrimary} />
-        </View>
+        <CleanMailLogo size={36} />
         <View style={styles.brandTextWrap}>
           <Text style={[styles.brandTitle, { color: theme.textPrimary }]}>
             CleanMail
@@ -274,7 +273,9 @@ export function NavigationDrawer({
           <Text style={[styles.brandSub, { color: theme.textMuted }]}>
             {activeAccount
               ? activeAccount.email
-              : `${accounts.length} accounts`}
+              : accounts.length === 0
+                ? 'No account connected'
+                : `${accounts.length} accounts`}
           </Text>
         </View>
         {!isPermanentSidebar && (
@@ -482,13 +483,6 @@ const styles = StyleSheet.create({
     paddingHorizontal: 16,
     paddingBottom: 12,
     gap: 12,
-  },
-  brandLogo: {
-    width: 34,
-    height: 34,
-    borderRadius: 10,
-    alignItems: 'center',
-    justifyContent: 'center',
   },
   brandTextWrap: {
     flex: 1,

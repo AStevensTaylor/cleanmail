@@ -64,6 +64,7 @@ export function getGoogleRedirectUri(
 }
 
 const TOKEN_PREFIX = 'cleanmail_oauth_';
+const webMemoryTokens = new Map<string, string>();
 
 export async function saveAccountTokens(
   accountId: string,
@@ -75,6 +76,7 @@ export async function saveAccountTokens(
 ): Promise<void> {
   const payload = JSON.stringify(tokens);
   if (Platform.OS === 'web') {
+    webMemoryTokens.set(`${TOKEN_PREFIX}${accountId}`, payload);
     try {
       if (typeof window !== 'undefined' && window.localStorage) {
         window.localStorage.setItem(`${TOKEN_PREFIX}${accountId}`, payload);
@@ -97,6 +99,8 @@ export async function loadAccountTokens(accountId: string): Promise<{
     if (Platform.OS === 'web') {
       if (typeof window !== 'undefined' && window.localStorage) {
         raw = window.localStorage.getItem(`${TOKEN_PREFIX}${accountId}`);
+      } else {
+        raw = webMemoryTokens.get(`${TOKEN_PREFIX}${accountId}`) ?? null;
       }
     } else {
       raw = await SecureStore.getItemAsync(`${TOKEN_PREFIX}${accountId}`);
@@ -110,6 +114,7 @@ export async function loadAccountTokens(accountId: string): Promise<{
 export async function clearAccountTokens(accountId: string): Promise<void> {
   try {
     if (Platform.OS === 'web') {
+      webMemoryTokens.delete(`${TOKEN_PREFIX}${accountId}`);
       if (typeof window !== 'undefined' && window.localStorage) {
         window.localStorage.removeItem(`${TOKEN_PREFIX}${accountId}`);
       }

@@ -56,7 +56,7 @@ export function FilterEditorModal({
   const accountId =
     editingFilter?.accountId ??
     (activeAccountId === 'ALL' ? accounts[0]?.id : activeAccountId) ??
-    'acc_personal';
+    '';
 
   const [name, setName] = React.useState('');
   const [from, setFrom] = React.useState('');

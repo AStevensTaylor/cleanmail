@@ -7,7 +7,7 @@ import {
   summarizeThreadLocally,
 } from '@/services/ai/localHeuristicEngine';
 import { aiEngine } from '@/services/ai/aiEngine';
-import { createSeedDataset } from '@/services/storage/seedData';
+import { createSeedDataset } from './fixtures/seedData';
 
 describe('on-device AI & Magic Cue engine', () => {
   const now = 1_796_218_469_000;

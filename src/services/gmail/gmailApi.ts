@@ -7,6 +7,7 @@ import {
 } from '@/types/mail';
 import {
   buildRfc2822RawEmail,
+  decodeHtmlEntities,
   extractHeaders,
   parseAddressHeader,
   parseGmailPayload,
@@ -15,6 +16,25 @@ import {
 } from './mimeUtils';
 
 const BASE_URL = 'https://gmail.googleapis.com/gmail/v1/users/me';
+const RETRYABLE_STATUS_CODES = new Set([429, 500, 502, 503, 504]);
+const MAX_RETRY_ATTEMPTS = 4;
+
+const METADATA_HEADERS = [
+  'From',
+  'To',
+  'Cc',
+  'Bcc',
+  'Subject',
+  'Date',
+  'List-Unsubscribe',
+  'Precedence',
+  'Auto-Submitted',
+  'X-Mailer',
+  'Reply-To',
+  'Message-ID',
+  'In-Reply-To',
+  'References',
+];
 
 export class GmailApiError extends Error {
   status: number;
@@ -74,35 +94,104 @@ interface GmailFilterResource {
   };
 }
 
+export interface GmailHistoryMessageRef {
+  id: string;
+  threadId: string;
+  labelIds?: string[];
+}
+
+export interface GmailHistoryRecord {
+  id: string;
+  messagesAdded?: Array<{ message: GmailHistoryMessageRef }>;
+  messagesDeleted?: Array<{ message: GmailHistoryMessageRef }>;
+  labelsAdded?: Array<{ message: GmailHistoryMessageRef; labelIds: string[] }>;
+  labelsRemoved?: Array<{ message: GmailHistoryMessageRef; labelIds: string[] }>;
+}
+
+function createAbortError(): Error {
+  const err = new Error('The operation was aborted.');
+  err.name = 'AbortError';
+  return err;
+}
+
+function delayWithSignal(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(createAbortError());
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(createAbortError());
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+function parseRetryAfterMs(headerVal: string | null): number | null {
+  if (!headerVal) return null;
+  const trimmed = headerVal.trim();
+  const seconds = Number(trimmed);
+  if (Number.isFinite(seconds) && seconds >= 0) {
+    return Math.min(30_000, Math.round(seconds * 1000));
+  }
+  return null;
+}
+
 async function gmailFetch<T>(
   accessToken: string,
   path: string,
   init?: RequestInit
 ): Promise<T> {
-  const res = await fetch(`${BASE_URL}${path}`, {
-    ...init,
-    headers: {
-      Authorization: `Bearer ${accessToken}`,
-      'Content-Type': 'application/json',
-      ...(init?.headers ?? {}),
-    },
-  });
+  for (let attempt = 0; attempt <= MAX_RETRY_ATTEMPTS; attempt++) {
+    if (init?.signal?.aborted) {
+      throw createAbortError();
+    }
 
-  if (!res.ok) {
+    const res = await fetch(`${BASE_URL}${path}`, {
+      ...init,
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json',
+        ...(init?.headers ?? {}),
+      },
+    });
+
+    if (res.ok) {
+      if (res.status === 204) {
+        return {} as T;
+      }
+      return (await res.json()) as T;
+    }
+
+    if (
+      RETRYABLE_STATUS_CODES.has(res.status) &&
+      attempt < MAX_RETRY_ATTEMPTS
+    ) {
+      const retryAfterMs = parseRetryAfterMs(res.headers?.get?.('Retry-After') ?? null);
+      const backoffMs =
+        retryAfterMs ??
+        Math.min(8000, 500 * 2 ** attempt) + Math.floor(Math.random() * 250);
+      await delayWithSignal(backoffMs, init?.signal ?? undefined);
+      continue;
+    }
+
     let message = `Gmail API HTTP ${res.status}`;
+    let code: string | undefined;
     try {
       const errBody = await res.json();
       message = errBody?.error?.message || message;
+      code = errBody?.error?.status;
     } catch {
       // keep HTTP message
     }
-    throw new GmailApiError(message, res.status);
+    throw new GmailApiError(message, res.status, code);
   }
 
-  if (res.status === 204) {
-    return {} as T;
-  }
-  return (await res.json()) as T;
+  throw new GmailApiError('Gmail API retry limit exceeded', 503);
 }
 
 export function mapGmailLabelResource(
@@ -122,11 +211,19 @@ export function mapGmailLabelResource(
 
 export function mapGmailMessageResource(
   res: GmailMessageResource,
-  accountId: string
+  accountId: string,
+  bodyLoaded = true
 ): EmailMessage {
   const labelIds = res.labelIds ?? [];
   const { rawMap, emailHeaders } = extractHeaders(res.payload?.headers ?? []);
-  const { bodyText, bodyHtml, attachments } = parseGmailPayload(res.payload);
+  const parsed = bodyLoaded
+    ? parseGmailPayload(res.payload)
+    : { bodyText: '', bodyHtml: undefined, attachments: [] };
+
+  const decodedSnippet = decodeHtmlEntities(res.snippet ?? '');
+  const bodyText = bodyLoaded
+    ? parsed.bodyText || decodedSnippet
+    : decodedSnippet;
 
   const from = parseAddressHeader(rawMap['from'])[0] ?? {
     name: 'Unknown',
@@ -147,9 +244,9 @@ export function mapGmailMessageResource(
     cc,
     bcc,
     subject,
-    snippet: res.snippet ?? bodyText.slice(0, 140),
+    snippet: decodedSnippet || bodyText.slice(0, 140),
     bodyText,
-    bodyHtml,
+    bodyHtml: parsed.bodyHtml,
     date,
     labelIds,
     isUnread: labelIds.includes('UNREAD'),
@@ -157,7 +254,8 @@ export function mapGmailMessageResource(
     isImportant: labelIds.includes('IMPORTANT'),
     isDraft: labelIds.includes('DRAFT'),
     isSent: labelIds.includes('SENT'),
-    attachments,
+    bodyLoaded,
+    attachments: parsed.attachments,
     headers: emailHeaders,
     sizeBytes: res.sizeEstimate ?? bodyText.length,
   };
@@ -165,11 +263,20 @@ export function mapGmailMessageResource(
 
 export function mapGmailThreadResource(
   res: GmailThreadResource,
-  accountId: string
+  accountId: string,
+  bodyLoaded = true
 ): { thread: EmailThread; messages: EmailMessage[] } {
-  const messages = (res.messages ?? [])
-    .map((m) => mapGmailMessageResource(m, accountId))
+  const allMessages = (res.messages ?? [])
+    .map((m) => mapGmailMessageResource(m, accountId, bodyLoaded))
     .sort((a, b) => a.date - b.date);
+
+  // Exclude trashed/spam messages from thread aggregates if active messages exist,
+  // so a single trashed draft cannot poison a live INBOX thread.
+  const activeMessages = allMessages.filter(
+    (m) => !m.labelIds.includes('TRASH') && !m.labelIds.includes('SPAM')
+  );
+  const sourceMessages =
+    activeMessages.length > 0 ? activeMessages : allMessages;
 
   const labelSet = new Set<string>();
   const participantMap = new Map<string, EmailAddress>();
@@ -178,8 +285,12 @@ export function mapGmailThreadResource(
   let isImportant = false;
   let hasAttachments = false;
 
-  for (const m of messages) {
-    for (const l of m.labelIds) labelSet.add(l);
+  for (const m of sourceMessages) {
+    for (const l of m.labelIds) {
+      if (!l.startsWith('CATEGORY_')) {
+        labelSet.add(l);
+      }
+    }
     participantMap.set(m.from.email.toLowerCase(), m.from);
     if (m.isUnread) isUnread = true;
     if (m.isStarred) isStarred = true;
@@ -187,14 +298,31 @@ export function mapGmailThreadResource(
     if (m.attachments.length > 0) hasAttachments = true;
   }
 
-  const latest = messages[messages.length - 1];
+  // Only inherit CATEGORY_* from INBOX messages when present so an archived message's
+  // category doesn't hide an INBOX + CATEGORY_PERSONAL thread out of Primary.
+  const inboxSource =
+    activeMessages.length > 0
+      ? activeMessages.filter((m) => m.labelIds.includes('INBOX'))
+      : [];
+  const categoryMessages =
+    inboxSource.length > 0 ? inboxSource : sourceMessages;
+  for (const m of categoryMessages) {
+    for (const l of m.labelIds) {
+      if (l.startsWith('CATEGORY_')) {
+        labelSet.add(l);
+      }
+    }
+  }
+
+  const latest = sourceMessages[sourceMessages.length - 1];
   const thread: EmailThread = {
     id: res.id,
     accountId,
-    subject: messages[0]?.subject ?? '(No subject)',
+    historyId: res.historyId,
+    subject: sourceMessages[0]?.subject ?? '(No subject)',
     snippet: latest?.snippet ?? '',
     lastMessageDate: latest?.date ?? Date.now(),
-    messageIds: messages.map((m) => m.id),
+    messageIds: sourceMessages.map((m) => m.id),
     participants: Array.from(participantMap.values()),
     labelIds: Array.from(labelSet),
     isUnread,
@@ -203,10 +331,10 @@ export function mapGmailThreadResource(
     isMuted: false,
     hasAttachments,
     magicCues: [],
-    messageCount: messages.length,
+    messageCount: sourceMessages.length,
   };
 
-  return { thread, messages };
+  return { thread, messages: sourceMessages };
 }
 
 export function mapGmailFilterResource(
@@ -244,22 +372,27 @@ export function mapGmailFilterResource(
 }
 
 export const gmailApi = {
-  async getProfile(accessToken: string): Promise<{
+  async getProfile(
+    accessToken: string,
+    signal?: AbortSignal
+  ): Promise<{
     emailAddress: string;
     messagesTotal: number;
     threadsTotal: number;
     historyId: string;
   }> {
-    return gmailFetch(accessToken, '/profile');
+    return gmailFetch(accessToken, '/profile', signal ? { signal } : undefined);
   },
 
   async listLabels(
     accessToken: string,
-    accountId: string
+    accountId: string,
+    signal?: AbortSignal
   ): Promise<GmailLabel[]> {
     const res = await gmailFetch<{ labels?: GmailLabelResource[] }>(
       accessToken,
-      '/labels'
+      '/labels',
+      signal ? { signal } : undefined
     );
     return (res.labels ?? []).map((l) => mapGmailLabelResource(l, accountId));
   },
@@ -314,12 +447,23 @@ export const gmailApi = {
 
   async listThreads(
     accessToken: string,
-    params?: { q?: string; labelIds?: string[]; maxResults?: number; pageToken?: string }
-  ): Promise<{ threads: Array<{ id: string; historyId?: string }>; nextPageToken?: string }> {
+    params?: {
+      q?: string;
+      labelIds?: string[];
+      maxResults?: number;
+      pageToken?: string;
+      includeSpamTrash?: boolean;
+      signal?: AbortSignal;
+    }
+  ): Promise<{
+    threads: Array<{ id: string; historyId?: string }>;
+    nextPageToken?: string;
+  }> {
     const search = new URLSearchParams();
     if (params?.q) search.set('q', params.q);
     if (params?.maxResults) search.set('maxResults', String(params.maxResults));
     if (params?.pageToken) search.set('pageToken', params.pageToken);
+    if (params?.includeSpamTrash) search.set('includeSpamTrash', 'true');
     if (params?.labelIds) {
       for (const lid of params.labelIds) search.append('labelIds', lid);
     }
@@ -327,7 +471,11 @@ export const gmailApi = {
     const res = await gmailFetch<{
       threads?: Array<{ id: string; historyId?: string }>;
       nextPageToken?: string;
-    }>(accessToken, `/threads${qs ? `?${qs}` : ''}`);
+    }>(
+      accessToken,
+      `/threads${qs ? `?${qs}` : ''}`,
+      params?.signal ? { signal: params.signal } : undefined
+    );
     return {
       threads: res.threads ?? [],
       nextPageToken: res.nextPageToken,
@@ -337,13 +485,22 @@ export const gmailApi = {
   async getThread(
     accessToken: string,
     accountId: string,
-    threadId: string
+    threadId: string,
+    format: 'full' | 'metadata' = 'full',
+    signal?: AbortSignal
   ): Promise<{ thread: EmailThread; messages: EmailMessage[] }> {
+    const search = new URLSearchParams({ format });
+    if (format === 'metadata') {
+      for (const h of METADATA_HEADERS) {
+        search.append('metadataHeaders', h);
+      }
+    }
     const res = await gmailFetch<GmailThreadResource>(
       accessToken,
-      `/threads/${encodeURIComponent(threadId)}?format=full`
+      `/threads/${encodeURIComponent(threadId)}?${search.toString()}`,
+      signal ? { signal } : undefined
     );
-    return mapGmailThreadResource(res, accountId);
+    return mapGmailThreadResource(res, accountId, format === 'full');
   },
 
   async modifyThread(
@@ -483,11 +640,13 @@ export const gmailApi = {
 
   async listFilters(
     accessToken: string,
-    accountId: string
+    accountId: string,
+    signal?: AbortSignal
   ): Promise<GmailFilter[]> {
     const res = await gmailFetch<{ filter?: GmailFilterResource[] }>(
       accessToken,
-      '/settings/filters'
+      '/settings/filters',
+      signal ? { signal } : undefined
     );
     return (res.filter ?? []).map((f) => mapGmailFilterResource(f, accountId));
   },
@@ -542,21 +701,32 @@ export const gmailApi = {
 
   async listHistory(
     accessToken: string,
-    startHistoryId: string
+    startHistoryId: string,
+    params?: { pageToken?: string; signal?: AbortSignal }
   ): Promise<{
-    history: Array<{ id: string }>;
+    history: GmailHistoryRecord[];
     historyId?: string;
+    nextPageToken?: string;
   }> {
+    const search = new URLSearchParams({
+      startHistoryId,
+    });
+    if (params?.pageToken) {
+      search.set('pageToken', params.pageToken);
+    }
     const res = await gmailFetch<{
-      history?: Array<{ id: string }>;
+      history?: GmailHistoryRecord[];
       historyId?: string;
+      nextPageToken?: string;
     }>(
       accessToken,
-      `/history?startHistoryId=${encodeURIComponent(startHistoryId)}`
+      `/history?${search.toString()}`,
+      params?.signal ? { signal: params.signal } : undefined
     );
     return {
       history: res.history ?? [],
       historyId: res.historyId,
+      nextPageToken: res.nextPageToken,
     };
   },
 };

@@ -47,6 +47,7 @@ export function SearchHeader({
   const threads = useMailStore((s) => s.threads);
   const accounts = useMailStore((s) => s.accounts);
   const activeAccountId = useMailStore((s) => s.activeAccountId);
+  const searchRemoteGmail = useMailStore((s) => s.searchRemoteGmail);
 
   const [isSearchFocused, setIsSearchFocused] = React.useState(false);
 
@@ -187,7 +188,10 @@ export function SearchHeader({
           onChangeText={setSearchQuery}
           onFocus={() => setIsSearchFocused(true)}
           onBlur={() => setIsSearchFocused(false)}
-          onSubmitEditing={() => addRecentSearch(searchQuery)}
+          onSubmitEditing={() => {
+            addRecentSearch(searchQuery);
+            void searchRemoteGmail(searchQuery);
+          }}
           placeholder="Search mail (from:, label:, has:attachment...)"
           placeholderTextColor={theme.textMuted}
           returnKeyType="search"
@@ -231,14 +235,18 @@ export function SearchHeader({
           ]}
           accessibilityLabel="Switch account"
         >
-          <Text style={styles.avatarText}>
-            {activeAccountId === 'ALL'
-              ? 'ALL'
-              : getInitials(
-                  activeAccount?.displayName ?? 'A',
-                  activeAccount?.email ?? 'a@b'
-                )}
-          </Text>
+          {accounts.length === 0 ? (
+            <MaterialIcons name="person-outline" size={18} color="#FFFFFF" />
+          ) : (
+            <Text style={styles.avatarText}>
+              {activeAccountId === 'ALL'
+                ? 'ALL'
+                : getInitials(
+                    activeAccount?.displayName ?? 'A',
+                    activeAccount?.email ?? 'a@b'
+                  )}
+            </Text>
+          )}
         </Pressable>
       </View>
 

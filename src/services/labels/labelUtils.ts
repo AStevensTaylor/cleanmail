@@ -193,6 +193,7 @@ export function threadMatchesMailboxView(
     case 'PRIMARY': {
       if (!thread.labelIds.includes('INBOX') || isTrash || isSpam) return false;
       if (!settings.inboxCategoriesEnabled) return true;
+      if (thread.labelIds.includes('CATEGORY_PERSONAL')) return true;
       const hasTabbedCategory = thread.labelIds.some((id) =>
         isEnabledCategoryLabel(id, settings)
       );

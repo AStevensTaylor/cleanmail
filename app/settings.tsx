@@ -2,6 +2,7 @@ import React from 'react';
 import {
   ActivityIndicator,
   Alert,
+  Platform,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -37,6 +38,7 @@ export default function SettingsScreen() {
   const llamaDownloadProgress = useMailStore((s) => s.llamaDownloadProgress);
   const isSyncing = useMailStore((s) => s.isSyncing);
   const syncError = useMailStore((s) => s.syncError);
+  const syncProgress = useMailStore((s) => s.syncProgress);
 
   const updateSettings = useMailStore((s) => s.updateSettings);
   const setAIProviderPreference = useMailStore(
@@ -46,21 +48,49 @@ export default function SettingsScreen() {
   const removeLlamaModel = useMailStore((s) => s.removeLlamaModel);
   const refreshAICapabilities = useMailStore((s) => s.refreshAICapabilities);
   const connectGmailAccount = useMailStore((s) => s.connectGmailAccount);
+  const removeAccount = useMailStore((s) => s.removeAccount);
   const syncActiveAccount = useMailStore((s) => s.syncActiveAccount);
-  const resetDemoData = useMailStore((s) => s.resetDemoData);
+  const loadMoreForActiveView = useMailStore((s) => s.loadMoreForActiveView);
 
   const oauthReady = isGoogleOAuthConfigured();
+  const hasIncompleteFullSync = accounts.some((a) => !a.fullSyncComplete);
 
   const handleConnectGmail = async () => {
     try {
       await connectGmailAccount();
-      Alert.alert('Connected', 'Gmail account linked and synced.');
+      Alert.alert('Connected', 'Gmail account linked and syncing.');
     } catch (err) {
       Alert.alert(
         'Gmail OAuth Setup',
         err instanceof Error ? err.message : 'Unable to connect Gmail account'
       );
     }
+  };
+
+  const handleRemoveAccount = (accountId: string, email: string) => {
+    const message = `Remove ${email}? Local synced messages, labels, and OAuth tokens for this account will be deleted from this device.`;
+    if (Platform.OS === 'web') {
+      if (
+        typeof window !== 'undefined' &&
+        typeof window.confirm === 'function' &&
+        !window.confirm(message)
+      ) {
+        return;
+      }
+      void removeAccount(accountId);
+      return;
+    }
+
+    Alert.alert('Remove Gmail account', message, [
+      { text: 'Cancel', style: 'cancel' },
+      {
+        text: 'Remove',
+        style: 'destructive',
+        onPress: () => {
+          void removeAccount(accountId);
+        },
+      },
+    ]);
   };
 
   const handleDownloadModel = async (repoFile: string) => {
@@ -285,21 +315,68 @@ export default function SettingsScreen() {
           <Text style={[styles.sectionTitle, { color: theme.textMuted }]}>
             ACCOUNTS & GMAIL API SYNC
           </Text>
-          {accounts.map((acc) => (
-            <View key={acc.id} style={styles.accountRow}>
-              <View
-                style={[styles.dot, { backgroundColor: acc.avatarColor }]}
-              />
-              <View style={{ flex: 1 }}>
-                <Text style={[styles.switchLabel, { color: theme.textPrimary }]}>
-                  {acc.displayName}
-                </Text>
-                <Text style={[styles.modelMeta, { color: theme.textMuted }]}>
-                  {acc.email} · {acc.mode === 'oauth' ? 'Live Gmail API' : 'Offline Demo'}
-                </Text>
-              </View>
+          {accounts.length === 0 ? (
+            <Text style={[styles.desc, { color: theme.textMuted }]}>
+              No Gmail accounts connected yet.
+            </Text>
+          ) : (
+            accounts.map((acc) => {
+              const syncedCount = acc.syncedThreadsCount ?? 0;
+              const estimateLabel = acc.totalThreadsEstimate
+                ? ` / ~${acc.totalThreadsEstimate}`
+                : '';
+              const statusSuffix = acc.fullSyncComplete
+                ? ' · All mail synced'
+                : syncedCount > 0
+                  ? ' · Partial sync'
+                  : '';
+              return (
+                <View key={acc.id} style={styles.accountRow}>
+                  <View
+                    style={[styles.dot, { backgroundColor: acc.avatarColor }]}
+                  />
+                  <View style={{ flex: 1 }}>
+                    <Text style={[styles.switchLabel, { color: theme.textPrimary }]}>
+                      {acc.displayName}
+                    </Text>
+                    <Text style={[styles.modelMeta, { color: theme.textMuted }]}>
+                      {acc.email} · {syncedCount}
+                      {estimateLabel} synced{statusSuffix}
+                    </Text>
+                  </View>
+                  <Pressable
+                    onPress={() => handleRemoveAccount(acc.id, acc.email)}
+                    style={[
+                      styles.removeAccBtn,
+                      { backgroundColor: theme.dangerContainer },
+                    ]}
+                  >
+                    <Text
+                      style={{
+                        color: theme.danger,
+                        fontSize: 12,
+                        fontWeight: '700',
+                      }}
+                    >
+                      Remove
+                    </Text>
+                  </Pressable>
+                </View>
+              );
+            })
+          )}
+
+          {syncProgress && (
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+              <ActivityIndicator size="small" color={theme.primary} />
+              <Text style={{ color: theme.textSecondary, fontSize: 12 }}>
+                {syncProgress.phase}
+                {syncProgress.total
+                  ? ` (${syncProgress.synced} / ~${syncProgress.total})`
+                  : ''}
+              </Text>
             </View>
-          ))}
+          )}
 
           {syncError && (
             <Text style={{ color: theme.danger, fontSize: 12 }}>{syncError}</Text>
@@ -316,10 +393,13 @@ export default function SettingsScreen() {
             </Pressable>
             <Pressable
               onPress={() => void syncActiveAccount()}
-              disabled={isSyncing}
+              disabled={isSyncing || accounts.length === 0}
               style={[
                 styles.actionPill,
-                { backgroundColor: theme.primaryContainer },
+                {
+                  backgroundColor: theme.primaryContainer,
+                  opacity: accounts.length === 0 ? 0.5 : 1,
+                },
               ]}
             >
               <Text
@@ -332,17 +412,26 @@ export default function SettingsScreen() {
                 {isSyncing ? 'Syncing...' : 'Sync Now'}
               </Text>
             </Pressable>
-            <Pressable
-              onPress={() => void resetDemoData()}
-              style={[
-                styles.actionPill,
-                { backgroundColor: theme.dangerContainer },
-              ]}
-            >
-              <Text style={{ color: theme.danger, fontSize: 12, fontWeight: '700' }}>
-                Reset Demo Data
-              </Text>
-            </Pressable>
+            {accounts.length > 0 && hasIncompleteFullSync && (
+              <Pressable
+                onPress={() => void loadMoreForActiveView()}
+                disabled={isSyncing}
+                style={[
+                  styles.actionPill,
+                  { backgroundColor: theme.chipBackground },
+                ]}
+              >
+                <Text
+                  style={{
+                    color: theme.textPrimary,
+                    fontSize: 12,
+                    fontWeight: '700',
+                  }}
+                >
+                  Sync Older Mail
+                </Text>
+              </Pressable>
+            )}
           </View>
         </View>
 
@@ -543,5 +632,10 @@ const styles = StyleSheet.create({
   modelBtn: { paddingHorizontal: 12, paddingVertical: 7, borderRadius: 10 },
   dlBadge: { alignItems: 'center', gap: 2 },
   accountRow: { flexDirection: 'row', alignItems: 'center', gap: 10 },
+  removeAccBtn: {
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 10,
+  },
   dot: { width: 12, height: 12, borderRadius: 6 },
 });

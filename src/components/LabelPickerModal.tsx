@@ -45,7 +45,7 @@ export function LabelPickerModal({
   const accountId =
     primaryThread?.accountId ??
     (activeAccountId === 'ALL' ? accounts[0]?.id : activeAccountId) ??
-    'acc_personal';
+    '';
 
   const userLabels = labels.filter((l) => l.type === 'user');
 

@@ -5,8 +5,8 @@ import {
   isWithinQuietHours,
   updateSenderAffinityFromFeedback,
 } from '@/services/notifications/smartNotificationEngine';
-import { SIMULATOR_PRESETS } from '@/services/notifications/simulatorPresets';
-import { createSeedDataset } from '@/services/storage/seedData';
+import { SIMULATOR_PRESETS } from './fixtures/simulatorPresets';
+import { createSeedDataset } from './fixtures/seedData';
 import { extractMagicCuesLocally } from '@/services/ai/localHeuristicEngine';
 
 describe('smartNotificationEngine', () => {

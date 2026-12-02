@@ -1,4 +1,16 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <rect width="64" height="64" rx="14" fill="#c026d3"/>
-  <text x="32" y="32" dy="0.35em" text-anchor="middle" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="32" font-weight="600" fill="#ffffff">G</text>
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <mask id="flap-gap-mask">
+      <rect width="1024" height="1024" fill="white"/>
+      <path d="M 120 180 L 904 180 L 824 282 L 512 535 L 200 282 Z" fill="black"/>
+      <path d="M 200 282 L 824 282 L 512 535 Z" fill="black" stroke="black" stroke-width="116" stroke-linejoin="round"/>
+    </mask>
+  </defs>
+  <rect width="1024" height="1024" fill="#F4F4F0"/>
+  <g mask="url(#flap-gap-mask)">
+    <rect x="200" y="282" width="624" height="460" rx="28" fill="none" stroke="#1655CE" stroke-width="56" stroke-linejoin="round"/>
+    <line x1="208" y1="734" x2="452" y2="500" stroke="#1655CE" stroke-width="50" stroke-linecap="butt"/>
+    <line x1="816" y1="734" x2="572" y2="500" stroke="#1655CE" stroke-width="50" stroke-linecap="butt"/>
+  </g>
+  <path d="M 200 282 L 824 282 L 512 535 Z" fill="none" stroke="#26ABF2" stroke-width="56" stroke-linejoin="round"/>
 </svg>

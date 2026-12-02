@@ -5,7 +5,7 @@ import {
   evaluateFiltersForIncomingMessage,
   matchesFilterCriteria,
 } from '@/services/filters/filterEngine';
-import { createSeedDataset } from '@/services/storage/seedData';
+import { createSeedDataset } from './fixtures/seedData';
 import { EmailMessage, GmailFilter } from '@/types/mail';
 
 describe('filterEngine', () => {

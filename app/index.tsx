@@ -1,6 +1,7 @@
 import React from 'react';
 import {
   ActivityIndicator,
+  Alert,
   FlatList,
   Pressable,
   RefreshControl,
@@ -17,6 +18,7 @@ import { useTheme } from '@/theme/useTheme';
 import { NavigationDrawer } from '@/components/NavigationDrawer';
 import { SearchHeader } from '@/components/SearchHeader';
 import { ThreadRow } from '@/components/ThreadRow';
+import { CleanMailLogo } from '@/components/CleanMailLogo';
 import { SnoozeModal } from '@/components/SnoozeModal';
 import { LabelPickerModal } from '@/components/LabelPickerModal';
 import { AccountSwitcherModal } from '@/components/AccountSwitcherModal';
@@ -58,10 +60,17 @@ export default function MailboxScreen() {
   const snoozeThreads = useMailStore((s) => s.snoozeThreads);
   const emptyMailbox = useMailStore((s) => s.emptyMailbox);
   const isSyncing = useMailStore((s) => s.isSyncing);
+  const syncError = useMailStore((s) => s.syncError);
+  const syncProgress = useMailStore((s) => s.syncProgress);
+  const viewPageTokens = useMailStore((s) => s.viewPageTokens);
   const syncActiveAccount = useMailStore((s) => s.syncActiveAccount);
+  const connectGmailAccount = useMailStore((s) => s.connectGmailAccount);
+  const loadMoreForActiveView = useMailStore((s) => s.loadMoreForActiveView);
+  const searchRemoteGmail = useMailStore((s) => s.searchRemoteGmail);
 
   const [drawerOpen, setDrawerOpen] = React.useState(false);
   const [accountModalOpen, setAccountModalOpen] = React.useState(false);
+  const [connectingGmail, setConnectingGmail] = React.useState(false);
   const [snoozeTargetIds, setSnoozeTargetIds] = React.useState<string[] | null>(
     null
   );
@@ -69,6 +78,38 @@ export default function MailboxScreen() {
     null
   );
   const [filterModalOpen, setFilterModalOpen] = React.useState(false);
+
+  const handleConnectGmail = async () => {
+    setConnectingGmail(true);
+    try {
+      await connectGmailAccount();
+    } catch (err) {
+      Alert.alert(
+        'Gmail Sign-In',
+        err instanceof Error ? err.message : 'Unable to connect Gmail account'
+      );
+    } finally {
+      setConnectingGmail(false);
+    }
+  };
+
+  const targetAccountsForView = React.useMemo(
+    () =>
+      activeView === 'ALL_INBOXES' || activeAccountId === 'ALL'
+        ? accounts
+        : accounts.filter((a) => a.id === activeAccountId),
+    [accounts, activeAccountId, activeView]
+  );
+
+  const hasMoreForView = React.useMemo(
+    () =>
+      targetAccountsForView.some(
+        (acc) =>
+          Boolean(viewPageTokens[`${acc.id}:${activeView}`]) ||
+          !acc.fullSyncComplete
+      ),
+    [targetAccountsForView, viewPageTokens, activeView]
+  );
 
   const allThreads = React.useMemo(
     () => Object.values(threadsMap),
@@ -221,9 +262,68 @@ export default function MailboxScreen() {
             </View>
           </View>
 
+          {syncProgress && (
+            <View
+              style={[
+                styles.statusStrip,
+                {
+                  backgroundColor: theme.surfaceVariant,
+                  borderBottomColor: theme.divider,
+                },
+              ]}
+            >
+              <ActivityIndicator size="small" color={theme.primary} />
+              <Text
+                numberOfLines={1}
+                style={[styles.statusStripText, { color: theme.textSecondary }]}
+              >
+                {syncProgress.phase}
+                {syncProgress.total
+                  ? ` (${syncProgress.synced} / ~${syncProgress.total})`
+                  : syncProgress.synced > 0
+                    ? ` (${syncProgress.synced} synced)`
+                    : ''}
+              </Text>
+            </View>
+          )}
+
+          {syncError && (
+            <View
+              style={[
+                styles.statusStrip,
+                {
+                  backgroundColor: theme.dangerContainer,
+                  borderBottomColor: theme.divider,
+                },
+              ]}
+            >
+              <MaterialIcons name="error-outline" size={16} color={theme.danger} />
+              <Text
+                numberOfLines={2}
+                style={[styles.statusStripText, { color: theme.danger }]}
+              >
+                {syncError}
+              </Text>
+              <Pressable
+                onPress={() => void syncActiveAccount()}
+                style={[styles.retryBtn, { backgroundColor: theme.surface }]}
+              >
+                <Text style={[styles.retryText, { color: theme.primary }]}>
+                  Retry
+                </Text>
+              </Pressable>
+            </View>
+          )}
+
           <FlatList
             data={displayedThreads}
             keyExtractor={(item) => item.id}
+            onEndReached={() => {
+              if (!isSearching && accounts.length > 0) {
+                void loadMoreForActiveView();
+              }
+            }}
+            onEndReachedThreshold={0.4}
             refreshControl={
               <RefreshControl
                 refreshing={isSyncing}
@@ -254,46 +354,163 @@ export default function MailboxScreen() {
             contentContainerStyle={
               displayedThreads.length === 0 ? styles.emptyContainer : styles.listPad
             }
+            ListFooterComponent={
+              accounts.length > 0 && isSearching ? (
+                <View style={styles.footerWrap}>
+                  <Pressable
+                    onPress={() => void searchRemoteGmail(combinedSearch)}
+                    disabled={isSyncing}
+                    style={[
+                      styles.footerBtn,
+                      {
+                        backgroundColor: theme.surfaceVariant,
+                        borderColor: theme.border,
+                      },
+                    ]}
+                  >
+                    {isSyncing ? (
+                      <ActivityIndicator size="small" color={theme.primary} />
+                    ) : (
+                      <MaterialIcons
+                        name="cloud-download"
+                        size={16}
+                        color={theme.primary}
+                      />
+                    )}
+                    <Text
+                      style={[styles.footerBtnText, { color: theme.primary }]}
+                    >
+                      Search all mail on Gmail
+                    </Text>
+                  </Pressable>
+                </View>
+              ) : accounts.length > 0 &&
+                !isSearching &&
+                hasMoreForView &&
+                displayedThreads.length > 0 ? (
+                <View style={styles.footerWrap}>
+                  <Pressable
+                    onPress={() => void loadMoreForActiveView()}
+                    disabled={isSyncing}
+                    style={[
+                      styles.footerBtn,
+                      {
+                        backgroundColor: theme.surfaceVariant,
+                        borderColor: theme.border,
+                      },
+                    ]}
+                  >
+                    {isSyncing || syncProgress ? (
+                      <ActivityIndicator size="small" color={theme.primary} />
+                    ) : (
+                      <MaterialIcons
+                        name="history"
+                        size={16}
+                        color={theme.primary}
+                      />
+                    )}
+                    <Text
+                      style={[styles.footerBtnText, { color: theme.primary }]}
+                    >
+                      Load older mail from Gmail
+                    </Text>
+                  </Pressable>
+                </View>
+              ) : undefined
+            }
             ListEmptyComponent={
-              <View style={styles.emptyState}>
-                <MaterialIcons
-                  name={isSearching ? 'search-off' : 'mark-email-read'}
-                  size={44}
-                  color={theme.textMuted}
-                />
-                <Text style={[styles.emptyTitle, { color: theme.textPrimary }]}>
-                  {isSearching
-                    ? 'No conversations match your query'
-                    : `Nothing in ${viewTitle}`}
-                </Text>
-                <Text style={[styles.emptySub, { color: theme.textMuted }]}>
-                  {isSearching
-                    ? 'Try operators like from:, label:, has:attachment, or is:unread.'
-                    : 'All caught up.'}
-                </Text>
-              </View>
+              accounts.length === 0 ? (
+                <View style={styles.emptyState}>
+                  <CleanMailLogo size={72} />
+                  <Text style={[styles.emptyTitle, { color: theme.textPrimary }]}>
+                    Connect your Gmail account
+                  </Text>
+                  <Text style={[styles.emptySub, { color: theme.textMuted }]}>
+                    Sign in with Google to sync your Primary inbox, labels, and
+                    filters locally on your device.
+                  </Text>
+                  <Pressable
+                    onPress={() => void handleConnectGmail()}
+                    disabled={connectingGmail}
+                    style={[
+                      styles.connectBtn,
+                      { backgroundColor: theme.primary },
+                    ]}
+                  >
+                    {connectingGmail ? (
+                      <ActivityIndicator size="small" color={theme.onPrimary} />
+                    ) : (
+                      <Text
+                        style={[styles.connectBtnText, { color: theme.onPrimary }]}
+                      >
+                        Sign in with Google
+                      </Text>
+                    )}
+                  </Pressable>
+                </View>
+              ) : (
+                <View style={styles.emptyState}>
+                  <MaterialIcons
+                    name={isSearching ? 'search-off' : 'mark-email-read'}
+                    size={44}
+                    color={theme.textMuted}
+                  />
+                  <Text style={[styles.emptyTitle, { color: theme.textPrimary }]}>
+                    {isSearching
+                      ? 'No conversations match your query'
+                      : `Nothing in ${viewTitle}`}
+                  </Text>
+                  <Text style={[styles.emptySub, { color: theme.textMuted }]}>
+                    {isSearching
+                      ? 'Try operators like from:, label:, has:attachment, or search all mail on Gmail.'
+                      : 'Pull down to refresh or all caught up.'}
+                  </Text>
+                  {isSearching && (
+                    <Pressable
+                      onPress={() => void searchRemoteGmail(combinedSearch)}
+                      disabled={isSyncing}
+                      style={[
+                        styles.footerBtn,
+                        {
+                          backgroundColor: theme.surfaceVariant,
+                          borderColor: theme.border,
+                          marginTop: 8,
+                        },
+                      ]}
+                    >
+                      <Text
+                        style={[styles.footerBtnText, { color: theme.primary }]}
+                      >
+                        Search all mail on Gmail
+                      </Text>
+                    </Pressable>
+                  )}
+                </View>
+              )
             }
           />
 
-          <Pressable
-            onPress={() => router.push('/compose')}
-            style={({ pressed }) => [
-              styles.fab,
-              {
-                backgroundColor: theme.fabBackground,
-                opacity: pressed ? 0.9 : 1,
-              },
-            ]}
-          >
-            <MaterialIcons
-              name="edit"
-              size={22}
-              color={theme.fabForeground}
-            />
-            <Text style={[styles.fabText, { color: theme.fabForeground }]}>
-              Compose
-            </Text>
-          </Pressable>
+          {accounts.length > 0 && (
+            <Pressable
+              onPress={() => router.push('/compose')}
+              style={({ pressed }) => [
+                styles.fab,
+                {
+                  backgroundColor: theme.fabBackground,
+                  opacity: pressed ? 0.9 : 1,
+                },
+              ]}
+            >
+              <MaterialIcons
+                name="edit"
+                size={22}
+                color={theme.fabForeground}
+              />
+              <Text style={[styles.fabText, { color: theme.fabForeground }]}>
+                Compose
+              </Text>
+            </Pressable>
+          )}
         </View>
       </View>
 
@@ -420,6 +637,55 @@ const styles = StyleSheet.create({
   },
   fabText: {
     fontSize: 14,
+    fontWeight: '700',
+  },
+  statusStrip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingHorizontal: 16,
+    paddingVertical: 8,
+    borderBottomWidth: 1,
+    gap: 8,
+  },
+  statusStripText: {
+    flex: 1,
+    fontSize: 12,
+    fontWeight: '600',
+  },
+  retryBtn: {
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    borderRadius: 10,
+  },
+  retryText: {
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  connectBtn: {
+    marginTop: 10,
+    paddingHorizontal: 20,
+    paddingVertical: 12,
+    borderRadius: 22,
+  },
+  connectBtnText: {
+    fontSize: 14,
+    fontWeight: '700',
+  },
+  footerWrap: {
+    paddingVertical: 16,
+    alignItems: 'center',
+  },
+  footerBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingHorizontal: 16,
+    paddingVertical: 10,
+    borderRadius: 20,
+    borderWidth: 1,
+  },
+  footerBtnText: {
+    fontSize: 13,
     fontWeight: '700',
   },
 });

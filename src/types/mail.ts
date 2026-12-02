@@ -92,6 +92,7 @@ export interface EmailMessage {
   isDraft: boolean;
   isSent: boolean;
   scheduledAt?: number;
+  bodyLoaded?: boolean;
   attachments: EmailAttachment[];
   headers: EmailHeaders;
   sizeBytes: number;
@@ -153,6 +154,7 @@ export interface ThreadSummary {
 export interface EmailThread {
   id: string;
   accountId: string;
+  historyId?: string;
   subject: string;
   snippet: string;
   lastMessageDate: number;
@@ -215,12 +217,16 @@ export interface Account {
   email: string;
   displayName: string;
   avatarColor: string;
-  mode: 'demo' | 'oauth';
+  mode: 'oauth';
   accessToken?: string;
   refreshToken?: string;
   tokenExpiresAt?: number;
   lastSyncedAt?: number;
   historyId?: string;
+  fullSyncComplete?: boolean;
+  fullSyncPageToken?: string;
+  syncedThreadsCount?: number;
+  totalThreadsEstimate?: number;
 }
 
 export interface SenderAffinity {

@@ -50,8 +50,14 @@ export default function ComposeScreen() {
       : accounts.find((a) => a.id === activeAccountId)) ?? accounts[0];
 
   const [fromAccountId, setFromAccountId] = React.useState(
-    initialAccount?.id ?? 'acc_personal'
+    initialAccount?.id ?? ''
   );
+
+  React.useEffect(() => {
+    if (!fromAccountId && initialAccount?.id) {
+      setFromAccountId(initialAccount.id);
+    }
+  }, [fromAccountId, initialAccount?.id]);
   const [toText, setToText] = React.useState('');
   const [ccText, setCcText] = React.useState('');
   const [bccText, setBccText] = React.useState('');
@@ -195,6 +201,13 @@ export default function ComposeScreen() {
   };
 
   const handleSend = async (customScheduledAt?: number) => {
+    if (!selectedAccount) {
+      Alert.alert(
+        'No account connected',
+        'Connect a Gmail account in Settings before sending mail.'
+      );
+      return;
+    }
     const recipients = splitRecipients(toText);
     if (recipients.length === 0) {
       Alert.alert('Missing recipient', 'Add at least one recipient in To.');
@@ -206,7 +219,7 @@ export default function ComposeScreen() {
         draftMessageId: draftMsgId,
         threadId: thread?.id,
         mode: mode ?? 'new',
-        accountId: fromAccountId,
+        accountId: selectedAccount.id,
         to: recipients,
         cc: splitRecipients(ccText),
         bcc: splitRecipients(bccText),

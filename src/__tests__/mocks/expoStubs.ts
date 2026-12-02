@@ -64,8 +64,17 @@ export async function refreshAsync(): Promise<{
   return { accessToken: '' };
 }
 
-export async function setItemAsync(): Promise<void> {}
-export async function getItemAsync(): Promise<string | null> {
-  return null;
+const secureStoreMem = new Map<string, string>();
+
+export async function setItemAsync(key: string, value: string): Promise<void> {
+  secureStoreMem.set(key, value);
 }
-export async function deleteItemAsync(): Promise<void> {}
+export async function getItemAsync(key: string): Promise<string | null> {
+  return secureStoreMem.get(key) ?? null;
+}
+export async function deleteItemAsync(key: string): Promise<void> {
+  secureStoreMem.delete(key);
+}
+export function __clearSecureStoreStub(): void {
+  secureStoreMem.clear();
+}

@@ -11,6 +11,12 @@ import {
 } from '@/types/mail';
 import { extractMagicCuesLocally } from '@/services/ai/localHeuristicEngine';
 import { evaluateEmailNotification } from '@/services/notifications/smartNotificationEngine';
+import {
+  DEFAULT_APP_SETTINGS,
+  DEFAULT_NOTIFICATION_SETTINGS,
+} from '@/store/defaults';
+
+export { DEFAULT_APP_SETTINGS, DEFAULT_NOTIFICATION_SETTINGS };
 
 export interface SeedDataset {
   accounts: Account[];
@@ -26,41 +32,6 @@ export interface SeedDataset {
   notificationSettings: NotificationSettings;
 }
 
-export const DEFAULT_APP_SETTINGS: AppSettings = {
-  theme: 'system',
-  inboxCategoriesEnabled: true,
-  enabledCategories: {
-    social: true,
-    updates: true,
-    forums: true,
-    promotions: true,
-  },
-  swipeLeft: 'archive',
-  swipeRight: 'toggle_read',
-  undoSendDelaySeconds: 5,
-  blockRemoteImages: true,
-  aiPreferredProvider: 'auto',
-  autoSummarizeThreads: true,
-  magicCueEnabled: true,
-};
-
-export const DEFAULT_NOTIFICATION_SETTINGS: NotificationSettings = {
-  mode: 'smart',
-  quietHoursEnabled: true,
-  quietHoursStart: '22:30',
-  quietHoursEnd: '07:00',
-  allowVipBreakthrough: true,
-  allowUrgentBreakthrough: true,
-  notifyCategories: {
-    primary: true,
-    updates: false,
-    social: false,
-    forums: false,
-    promotions: false,
-  },
-  useOnDeviceAITieBreaker: true,
-};
-
 const MIN = 60_000;
 const HR = 60 * MIN;
 const DAY = 24 * HR;
@@ -72,7 +43,7 @@ export function createSeedDataset(now = Date.now()): SeedDataset {
       email: 'alex.morgan@gmail.com',
       displayName: 'Alex Morgan',
       avatarColor: '#1A73E8',
-      mode: 'demo',
+      mode: 'oauth',
       lastSyncedAt: now - 3 * MIN,
     },
     {
@@ -80,7 +51,7 @@ export function createSeedDataset(now = Date.now()): SeedDataset {
       email: 'alex@northstar.dev',
       displayName: 'Alex Morgan (Work)',
       avatarColor: '#188038',
-      mode: 'demo',
+      mode: 'oauth',
       lastSyncedAt: now - 5 * MIN,
     },
   ];

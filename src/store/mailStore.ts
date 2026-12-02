@@ -21,12 +21,17 @@ import {
   SenderAffinity,
   UndoAction,
 } from '@/types/mail';
-import { storageAdapter } from '@/services/storage/storageAdapter';
 import {
-  createSeedDataset,
+  clearPersistedState,
+  enqueuePersistState,
+  flushPersistedState,
+  loadPersistedState,
+  PersistedMailState,
+} from '@/services/storage/statePersistence';
+import {
   DEFAULT_APP_SETTINGS,
   DEFAULT_NOTIFICATION_SETTINGS,
-} from '@/services/storage/seedData';
+} from '@/store/defaults';
 import {
   applyFilterRetroactively,
   evaluateFiltersForIncomingMessage,
@@ -47,9 +52,9 @@ import {
   dispatchSmartNotification,
   registerBackgroundSyncTask,
 } from '@/services/notifications/notificationService';
-import { SIMULATOR_PRESETS } from '@/services/notifications/simulatorPresets';
-import { gmailApi } from '@/services/gmail/gmailApi';
+import { gmailApi, GmailApiError } from '@/services/gmail/gmailApi';
 import {
+  clearAccountTokens,
   loadAccountTokens,
   refreshGoogleAccessToken,
   runGoogleOAuthPkce,
@@ -57,23 +62,10 @@ import {
 } from '@/services/gmail/gmailAuth';
 import { getAvatarColor, GMAIL_LABEL_COLORS } from '@/theme/colors';
 
-const STORAGE_KEY = 'cleanmail_store_state_v1';
-
-interface PersistedState {
-  accounts: Account[];
-  activeAccountId: string;
-  activeView: MailboxViewId;
-  labels: GmailLabel[];
-  threads: Record<string, EmailThread>;
-  messages: Record<string, EmailMessage>;
-  filters: GmailFilter[];
-  vipSenders: string[];
-  blockedSenders: string[];
-  affinities: Record<string, SenderAffinity>;
-  notificationLog: NotificationDecision[];
-  settings: AppSettings;
-  notificationSettings: NotificationSettings;
-  recentSearches: string[];
+export interface SyncProgressState {
+  synced: number;
+  total?: number;
+  phase: string;
 }
 
 export interface MailStoreState {
@@ -101,9 +93,12 @@ export interface MailStoreState {
   undoAction: UndoAction | null;
   aiCapabilities: AICapabilities;
   summarizingThreadIds: Record<string, boolean>;
+  loadingBodyThreadIds: Record<string, boolean>;
   llamaDownloadProgress: Record<string, number>;
   isSyncing: boolean;
   syncError: string | null;
+  syncProgress: SyncProgressState | null;
+  viewPageTokens: Record<string, string | undefined>;
 
   hydrate: () => Promise<void>;
   setActiveView: (viewId: MailboxViewId) => void;
@@ -190,7 +185,6 @@ export interface MailStoreState {
     message: EmailMessage,
     targetThreadId?: string
   ) => Promise<NotificationDecision>;
-  simulateIncomingEmail: (presetId: string) => Promise<NotificationDecision | null>;
   submitNotificationFeedback: (
     decisionId: string,
     feedback: 'wanted' | 'unwanted'
@@ -202,8 +196,12 @@ export interface MailStoreState {
   dismissBanner: () => void;
 
   connectGmailAccount: () => Promise<Account>;
+  removeAccount: (accountId: string) => Promise<void>;
   syncActiveAccount: () => Promise<void>;
-  resetDemoData: () => Promise<void>;
+  syncMailboxView: (viewId: MailboxViewId) => Promise<void>;
+  loadMoreForActiveView: () => Promise<void>;
+  loadThreadBody: (threadId: string) => Promise<void>;
+  searchRemoteGmail: (query: string) => Promise<void>;
 }
 
 const DEFAULT_CAPABILITIES: AICapabilities = {
@@ -216,8 +214,51 @@ const DEFAULT_CAPABILITIES: AICapabilities = {
   platform: 'unknown',
 };
 
-function persistState(state: MailStoreState) {
-  const payload: PersistedState = {
+const FULL_SYNC_BATCH_CAP = 1000;
+const FULL_BODY_INITIAL_THRESHOLD = 150;
+
+const accountSyncControllers = new Map<string, AbortController>();
+const accountSyncGenerations = new Map<string, number>();
+const activeFullSyncAccounts = new Set<string>();
+
+function ensureAccountSyncContext(accountId: string): {
+  generation: number;
+  signal: AbortSignal;
+} {
+  const generation = accountSyncGenerations.get(accountId) ?? 1;
+  accountSyncGenerations.set(accountId, generation);
+  let controller = accountSyncControllers.get(accountId);
+  if (!controller || controller.signal.aborted) {
+    controller = new AbortController();
+    accountSyncControllers.set(accountId, controller);
+  }
+  return { generation, signal: controller.signal };
+}
+
+function isSyncCancelled(
+  accountId: string,
+  generation: number,
+  get: () => MailStoreState
+): boolean {
+  if ((accountSyncGenerations.get(accountId) ?? 0) !== generation) return true;
+  const controller = accountSyncControllers.get(accountId);
+  if (controller?.signal.aborted) return true;
+  return !get().accounts.some((a) => a.id === accountId);
+}
+
+function cancelAccountSync(accountId: string): void {
+  const nextGen = (accountSyncGenerations.get(accountId) ?? 1) + 1;
+  accountSyncGenerations.set(accountId, nextGen);
+  const controller = accountSyncControllers.get(accountId);
+  if (controller && !controller.signal.aborted) {
+    controller.abort();
+  }
+  accountSyncControllers.delete(accountId);
+  activeFullSyncAccounts.delete(accountId);
+}
+
+function toPersistedState(state: MailStoreState): PersistedMailState {
+  return {
     accounts: state.accounts,
     activeAccountId: state.activeAccountId,
     activeView: state.activeView,
@@ -228,12 +269,15 @@ function persistState(state: MailStoreState) {
     vipSenders: state.vipSenders,
     blockedSenders: state.blockedSenders,
     affinities: state.affinities,
-    notificationLog: state.notificationLog.slice(0, 120),
+    notificationLog: state.notificationLog,
     settings: state.settings,
     notificationSettings: state.notificationSettings,
-    recentSearches: state.recentSearches.slice(0, 12),
+    recentSearches: state.recentSearches,
   };
-  void storageAdapter.setItem(STORAGE_KEY, JSON.stringify(payload));
+}
+
+function persistState(state: MailStoreState): void {
+  void enqueuePersistState(toPersistedState(state));
 }
 
 function buildUndoSnapshot(
@@ -314,8 +358,10 @@ function mutateThreads(
   };
 }
 
-async function getValidAccessToken(account: Account): Promise<string | null> {
-  if (account.mode !== 'oauth') return null;
+async function getValidAccessToken(
+  account: Account,
+  forceRefresh = false
+): Promise<string | null> {
   let token = account.accessToken;
   const stored = await loadAccountTokens(account.id);
   if (stored?.accessToken) {
@@ -324,7 +370,10 @@ async function getValidAccessToken(account: Account): Promise<string | null> {
   const expiresAt = stored?.expiresAt ?? account.tokenExpiresAt;
   const refresh = stored?.refreshToken ?? account.refreshToken;
 
-  if (expiresAt && Date.now() >= expiresAt - 60_000 && refresh) {
+  if (
+    (forceRefresh || (expiresAt && Date.now() >= expiresAt - 60_000)) &&
+    refresh
+  ) {
     const refreshed = await refreshGoogleAccessToken(refresh);
     const nextExpires = refreshed.expiresIn
       ? Date.now() + refreshed.expiresIn * 1000
@@ -340,6 +389,33 @@ async function getValidAccessToken(account: Account): Promise<string | null> {
   return token ?? null;
 }
 
+async function withValidToken<T>(
+  accountId: string,
+  get: () => MailStoreState,
+  fn: (token: string, account: Account) => Promise<T>
+): Promise<T> {
+  const account = get().accounts.find((a) => a.id === accountId);
+  if (!account) {
+    throw new Error(`Account ${accountId} not found`);
+  }
+  const token = await getValidAccessToken(account, false);
+  if (!token) {
+    throw new GmailApiError('No valid OAuth access token for account', 401);
+  }
+  try {
+    return await fn(token, account);
+  } catch (err) {
+    if (err instanceof GmailApiError && err.status === 401) {
+      const latestAcc = get().accounts.find((a) => a.id === accountId) ?? account;
+      const refreshed = await getValidAccessToken(latestAcc, true);
+      if (refreshed && refreshed !== token) {
+        return await fn(refreshed, latestAcc);
+      }
+    }
+    throw err;
+  }
+}
+
 function runOAuthSync(
   accountId: string,
   get: () => MailStoreState,
@@ -350,9 +426,7 @@ function runOAuthSync(
   if (!account || account.mode !== 'oauth') return;
   void (async () => {
     try {
-      const token = await getValidAccessToken(account);
-      if (!token) return;
-      await fn(token, account);
+      await withValidToken(accountId, get, fn);
     } catch (err) {
       set({
         syncError:
@@ -372,6 +446,397 @@ function syncThreadsModifyRemote(
     runOAuthSync(accountId, get, set, async (token) => {
       await fn(token, threadId);
     });
+  }
+}
+
+interface GmailListQueryParams {
+  labelIds?: string[];
+  q?: string;
+  includeSpamTrash?: boolean;
+}
+
+function buildGmailListParams(
+  viewId: MailboxViewId
+): GmailListQueryParams | null {
+  switch (viewId) {
+    case 'PRIMARY':
+      return {
+        labelIds: ['INBOX', 'CATEGORY_PERSONAL'],
+        includeSpamTrash: false,
+      };
+    case 'ALL_INBOXES':
+    case 'INBOX':
+      return { labelIds: ['INBOX'], includeSpamTrash: false };
+    case 'CATEGORY_SOCIAL':
+    case 'CATEGORY_UPDATES':
+    case 'CATEGORY_FORUMS':
+    case 'CATEGORY_PROMOTIONS':
+      return { labelIds: ['INBOX', viewId], includeSpamTrash: false };
+    case 'CATEGORY_PERSONAL':
+      return { labelIds: ['INBOX', 'CATEGORY_PERSONAL'], includeSpamTrash: false };
+    case 'STARRED':
+    case 'IMPORTANT':
+    case 'SENT':
+    case 'DRAFT':
+      return { labelIds: [viewId], includeSpamTrash: false };
+    case 'SPAM':
+    case 'TRASH':
+      return { labelIds: [viewId], includeSpamTrash: true };
+    case 'UNREAD':
+      return { labelIds: ['UNREAD'], includeSpamTrash: false };
+    case 'ALL':
+      return { includeSpamTrash: false };
+    case 'SNOOZED':
+    case 'SCHEDULED':
+    case 'OUTBOX':
+      return null;
+    default: {
+      if (typeof viewId === 'string' && viewId.startsWith('virtual:')) {
+        const prefix = viewId.slice('virtual:'.length);
+        return { q: `label:"${prefix}"`, includeSpamTrash: false };
+      }
+      return { labelIds: [viewId], includeSpamTrash: false };
+    }
+  }
+}
+
+function countAccountThreads(
+  threads: Record<string, EmailThread>,
+  accountId: string
+): number {
+  let count = 0;
+  for (const thr of Object.values(threads)) {
+    if (thr.accountId === accountId) count++;
+  }
+  return count;
+}
+
+interface FetchedThreadBundle {
+  thread: EmailThread;
+  messages: EmailMessage[];
+}
+
+async function fetchThreadsBatched(options: {
+  accountId: string;
+  items: Array<{ id: string; historyId?: string }>;
+  format: 'full' | 'metadata' | ((index: number, id: string) => 'full' | 'metadata');
+  requireFullBody?: boolean;
+  forceRefetch?: boolean;
+  batchSize?: number;
+  concurrency?: number;
+  signal?: AbortSignal;
+  generation: number;
+  getState: () => MailStoreState;
+  onBatch: (
+    fetched: FetchedThreadBundle[],
+    deletedIds: string[],
+    processedCount: number
+  ) => void | Promise<void>;
+}): Promise<number> {
+  const seen = new Set<string>();
+  const uniqueItems: Array<{ id: string; historyId?: string }> = [];
+  for (const item of options.items) {
+    if (!item?.id || seen.has(item.id)) continue;
+    seen.add(item.id);
+    uniqueItems.push(item);
+  }
+
+  const state = options.getState();
+  const pending: Array<{
+    id: string;
+    historyId?: string;
+    fmt: 'full' | 'metadata';
+  }> = [];
+
+  uniqueItems.forEach((item, idx) => {
+    const desiredFormat =
+      typeof options.format === 'function'
+        ? options.format(idx, item.id)
+        : options.format;
+    const existing = state.threads[item.id];
+    if (!options.forceRefetch && existing) {
+      const historyMatches =
+        item.historyId !== undefined && existing.historyId === item.historyId;
+      const needsBodyUpgrade =
+        desiredFormat === 'full' &&
+        options.requireFullBody &&
+        existing.messageIds.some(
+          (mid) => state.messages[mid]?.bodyLoaded === false
+        );
+      if (historyMatches && !needsBodyUpgrade) {
+        return;
+      }
+    }
+    pending.push({ id: item.id, historyId: item.historyId, fmt: desiredFormat });
+  });
+
+  if (pending.length === 0) {
+    return 0;
+  }
+
+  const batchSize = options.batchSize ?? 12;
+  const concurrency = options.concurrency ?? 5;
+  let totalFetched = 0;
+
+  for (let start = 0; start < pending.length; start += batchSize) {
+    if (
+      options.signal?.aborted ||
+      isSyncCancelled(options.accountId, options.generation, options.getState)
+    ) {
+      break;
+    }
+
+    const slice = pending.slice(start, start + batchSize);
+    const fetched: FetchedThreadBundle[] = [];
+    const deletedIds: string[] = [];
+    let cursor = 0;
+
+    const worker = async () => {
+      while (cursor < slice.length) {
+        if (
+          options.signal?.aborted ||
+          isSyncCancelled(options.accountId, options.generation, options.getState)
+        ) {
+          return;
+        }
+        const workIndex = cursor++;
+        const item = slice[workIndex];
+        try {
+          const res = await withValidToken(
+            options.accountId,
+            options.getState,
+            (token) =>
+              gmailApi.getThread(
+                token,
+                options.accountId,
+                item.id,
+                item.fmt,
+                options.signal
+              )
+          );
+          fetched.push(res);
+        } catch (err) {
+          if (err instanceof Error && err.name === 'AbortError') {
+            return;
+          }
+          if (err instanceof GmailApiError && err.status === 404) {
+            deletedIds.push(item.id);
+          } else if (err instanceof GmailApiError && err.status === 401) {
+            throw err;
+          }
+          // Skip transient single-thread failure without aborting the batch
+        }
+      }
+    };
+
+    const workerCount = Math.min(concurrency, slice.length);
+    await Promise.all(Array.from({ length: workerCount }, () => worker()));
+
+    if (
+      options.signal?.aborted ||
+      isSyncCancelled(options.accountId, options.generation, options.getState)
+    ) {
+      break;
+    }
+
+    totalFetched += fetched.length;
+    if (fetched.length > 0 || deletedIds.length > 0) {
+      await options.onBatch(fetched, deletedIds, start + slice.length);
+    }
+  }
+
+  return totalFetched;
+}
+
+function mergeFetchedBatchIntoState(
+  state: MailStoreState,
+  fetched: FetchedThreadBundle[],
+  deletedIds: string[],
+  accountId: string
+): {
+  threads: Record<string, EmailThread>;
+  messages: Record<string, EmailMessage>;
+  syncedThreadsCount: number;
+} {
+  const nextThreads = { ...state.threads };
+  const nextMessages = { ...state.messages };
+
+  for (const tid of deletedIds) {
+    const existing = nextThreads[tid];
+    if (existing) {
+      for (const mid of existing.messageIds) {
+        delete nextMessages[mid];
+      }
+      delete nextThreads[tid];
+    }
+  }
+
+  for (const item of fetched) {
+    const existing = nextThreads[item.thread.id];
+    const cues = item.messages.flatMap((m) => aiEngine.extractMagicCues(m));
+
+    const mergedMsgs: EmailMessage[] = [];
+    for (const incomingMsg of item.messages) {
+      const prevMsg = nextMessages[incomingMsg.id];
+      // Do not downgrade an already loaded full message back to metadata snippet
+      if (incomingMsg.bodyLoaded === false && prevMsg?.bodyLoaded === true) {
+        const preserved: EmailMessage = {
+          ...prevMsg,
+          labelIds: incomingMsg.labelIds,
+          isUnread: incomingMsg.isUnread,
+          isStarred: incomingMsg.isStarred,
+          isImportant: incomingMsg.isImportant,
+          isDraft: incomingMsg.isDraft,
+          isSent: incomingMsg.isSent,
+        };
+        nextMessages[incomingMsg.id] = preserved;
+        mergedMsgs.push(preserved);
+      } else {
+        nextMessages[incomingMsg.id] = incomingMsg;
+        mergedMsgs.push(incomingMsg);
+      }
+    }
+
+    const summary =
+      existing?.summary &&
+      existing.summary.messageCountAtGeneration === item.thread.messageCount
+        ? existing.summary
+        : undefined;
+
+    nextThreads[item.thread.id] = {
+      ...item.thread,
+      isMuted: existing?.isMuted ?? false,
+      snoozedUntil: existing?.snoozedUntil,
+      summary,
+      magicCues: cues.length > 0 ? cues : existing?.magicCues ?? [],
+      messageIds: mergedMsgs.map((m) => m.id),
+    };
+  }
+
+  return {
+    threads: nextThreads,
+    messages: nextMessages,
+    syncedThreadsCount: countAccountThreads(nextThreads, accountId),
+  };
+}
+
+async function runFullAccountSync(
+  accountId: string,
+  generation: number,
+  signal: AbortSignal,
+  get: () => MailStoreState,
+  set: (partial: Partial<MailStoreState> | ((s: MailStoreState) => Partial<MailStoreState>)) => void
+): Promise<void> {
+  if (activeFullSyncAccounts.has(accountId)) return;
+  activeFullSyncAccounts.add(accountId);
+
+  try {
+    let fetchedNewCount = 0;
+
+    while (!isSyncCancelled(accountId, generation, get)) {
+      const acc = get().accounts.find((a) => a.id === accountId);
+      if (!acc || acc.fullSyncComplete) break;
+      if (fetchedNewCount >= FULL_SYNC_BATCH_CAP) break;
+
+      const pageToken = acc.fullSyncPageToken;
+      const listRes = await withValidToken(accountId, get, (token) =>
+        gmailApi.listThreads(token, {
+          maxResults: 100,
+          includeSpamTrash: true,
+          pageToken,
+          signal,
+        })
+      );
+
+      if (isSyncCancelled(accountId, generation, get)) break;
+
+      const existingCount = countAccountThreads(get().threads, accountId);
+
+      const pageFetched = await fetchThreadsBatched({
+        accountId,
+        items: listRes.threads,
+        format: (idx) =>
+          existingCount + idx < FULL_BODY_INITIAL_THRESHOLD &&
+          fetchedNewCount + idx < 100
+            ? 'full'
+            : 'metadata',
+        requireFullBody: false,
+        batchSize: 20,
+        concurrency: 5,
+        signal,
+        generation,
+        getState: get,
+        onBatch: (fetched, deletedIds) => {
+          if (isSyncCancelled(accountId, generation, get)) return;
+          set((s) => {
+            const merged = mergeFetchedBatchIntoState(
+              s,
+              fetched,
+              deletedIds,
+              accountId
+            );
+            const currentAcc = s.accounts.find((a) => a.id === accountId);
+            return {
+              threads: merged.threads,
+              messages: merged.messages,
+              accounts: s.accounts.map((a) =>
+                a.id === accountId
+                  ? { ...a, syncedThreadsCount: merged.syncedThreadsCount }
+                  : a
+              ),
+              syncProgress: {
+                synced: merged.syncedThreadsCount,
+                total: currentAcc?.totalThreadsEstimate,
+                phase: 'Syncing older mail…',
+              },
+            };
+          });
+          persistState(get());
+        },
+      });
+
+      fetchedNewCount += pageFetched;
+
+      if (isSyncCancelled(accountId, generation, get)) break;
+
+      const nextToken = listRes.nextPageToken;
+      const complete = !nextToken;
+
+      set((s) => {
+        const syncedTotal = countAccountThreads(s.threads, accountId);
+        return {
+          accounts: s.accounts.map((a) =>
+            a.id === accountId
+              ? {
+                  ...a,
+                  fullSyncPageToken: nextToken,
+                  fullSyncComplete: complete,
+                  syncedThreadsCount: syncedTotal,
+                  lastSyncedAt: Date.now(),
+                }
+              : a
+          ),
+        };
+      });
+      persistState(get());
+
+      if (complete) break;
+    }
+  } catch (err) {
+    if (
+      !(err instanceof Error && err.name === 'AbortError') &&
+      !isSyncCancelled(accountId, generation, get)
+    ) {
+      set({
+        syncError:
+          err instanceof Error ? err.message : 'Background full sync failed',
+      });
+    }
+  } finally {
+    activeFullSyncAccounts.delete(accountId);
+    if (activeFullSyncAccounts.size === 0 && !get().isSyncing) {
+      set({ syncProgress: null });
+    }
   }
 }
 
@@ -400,85 +865,106 @@ export const useMailStore = create<MailStoreState>((set, get) => ({
   undoAction: null,
   aiCapabilities: DEFAULT_CAPABILITIES,
   summarizingThreadIds: {},
+  loadingBodyThreadIds: {},
   llamaDownloadProgress: {},
   isSyncing: false,
   syncError: null,
+  syncProgress: null,
+  viewPageTokens: {},
 
   async hydrate() {
     if (get().hydrated) return;
     try {
-      const raw = await storageAdapter.getItem(STORAGE_KEY);
-      if (raw) {
-        const parsed = JSON.parse(raw) as PersistedState;
-        const { threads: wokenThreads } = wakeExpiredSnoozes(parsed.threads ?? {});
+      const loaded = await loadPersistedState();
+      if (loaded) {
+        const { threads: wokenThreads, wokenIds } = wakeExpiredSnoozes(
+          loaded.state.threads ?? {}
+        );
         set({
           hydrated: true,
-          accounts: parsed.accounts ?? [],
-          activeAccountId: parsed.activeAccountId ?? 'ALL',
-          activeView: parsed.activeView ?? 'PRIMARY',
-          labels: parsed.labels ?? [],
+          accounts: loaded.state.accounts,
+          activeAccountId: loaded.state.activeAccountId,
+          activeView: loaded.state.activeView,
+          labels: loaded.state.labels,
           threads: wokenThreads,
-          messages: parsed.messages ?? {},
-          filters: parsed.filters ?? [],
-          vipSenders: parsed.vipSenders ?? [],
-          blockedSenders: parsed.blockedSenders ?? [],
-          affinities: parsed.affinities ?? {},
-          notificationLog: parsed.notificationLog ?? [],
-          settings: { ...DEFAULT_APP_SETTINGS, ...(parsed.settings ?? {}) },
-          notificationSettings: {
-            ...DEFAULT_NOTIFICATION_SETTINGS,
-            ...(parsed.notificationSettings ?? {}),
-          },
-          recentSearches: parsed.recentSearches ?? [],
+          messages: loaded.state.messages,
+          filters: loaded.state.filters,
+          vipSenders: loaded.state.vipSenders,
+          blockedSenders: loaded.state.blockedSenders,
+          affinities: loaded.state.affinities,
+          notificationLog: loaded.state.notificationLog,
+          settings: loaded.state.settings,
+          notificationSettings: loaded.state.notificationSettings,
+          recentSearches: loaded.state.recentSearches,
+          syncProgress: null,
+          loadingBodyThreadIds: {},
+          viewPageTokens: {},
         });
+        if (wokenIds.length > 0) {
+          persistState(get());
+        }
       } else {
-        const seed = createSeedDataset();
         set({
           hydrated: true,
-          accounts: seed.accounts,
+          accounts: [],
           activeAccountId: 'ALL',
           activeView: 'PRIMARY',
-          labels: seed.labels,
-          threads: seed.threads,
-          messages: seed.messages,
-          filters: seed.filters,
-          vipSenders: seed.vipSenders,
-          blockedSenders: seed.blockedSenders,
-          affinities: seed.affinities,
-          notificationLog: seed.notificationLog,
-          settings: seed.settings,
-          notificationSettings: seed.notificationSettings,
+          labels: [],
+          threads: {},
+          messages: {},
+          filters: [],
+          vipSenders: [],
+          blockedSenders: [],
+          affinities: {},
+          notificationLog: [],
+          activeBanner: null,
+          settings: DEFAULT_APP_SETTINGS,
+          notificationSettings: DEFAULT_NOTIFICATION_SETTINGS,
+          recentSearches: [],
+          syncProgress: null,
+          loadingBodyThreadIds: {},
+          viewPageTokens: {},
         });
-        persistState(get());
       }
     } catch {
-      const seed = createSeedDataset();
       set({
         hydrated: true,
-        accounts: seed.accounts,
+        accounts: [],
         activeAccountId: 'ALL',
         activeView: 'PRIMARY',
-        labels: seed.labels,
-        threads: seed.threads,
-        messages: seed.messages,
-        filters: seed.filters,
-        vipSenders: seed.vipSenders,
-        blockedSenders: seed.blockedSenders,
-        affinities: seed.affinities,
-        notificationLog: seed.notificationLog,
-        settings: seed.settings,
-        notificationSettings: seed.notificationSettings,
+        labels: [],
+        threads: {},
+        messages: {},
+        filters: [],
+        vipSenders: [],
+        blockedSenders: [],
+        affinities: {},
+        notificationLog: [],
+        activeBanner: null,
+        settings: DEFAULT_APP_SETTINGS,
+        notificationSettings: DEFAULT_NOTIFICATION_SETTINGS,
+        recentSearches: [],
+        syncProgress: null,
+        loadingBodyThreadIds: {},
+        viewPageTokens: {},
       });
     }
 
     void configureNotifications();
     void registerBackgroundSyncTask();
     void get().refreshAICapabilities();
+
+    if (get().accounts.length > 0) {
+      void get().syncActiveAccount();
+    }
   },
 
   setActiveView(viewId) {
     set({ activeView: viewId, selectedThreadIds: [] });
     persistState(get());
+    if (get().accounts.length > 0) {
+      void get().syncMailboxView(viewId);
+    }
   },
 
   switchAccount(accountId) {
@@ -940,11 +1426,20 @@ export const useMailStore = create<MailStoreState>((set, get) => ({
       'CATEGORY_FORUMS',
       'CATEGORY_PROMOTIONS',
     ];
+    const addingCat = addLabelIds.find((id) => categoryIds.includes(id));
+    const removedCategories = addingCat && targetThread
+      ? categoryIds.filter(
+          (c) => c !== addingCat && targetThread.labelIds.includes(c)
+        )
+      : [];
+    const effectiveRemoveIds = Array.from(
+      new Set([...removeLabelIds, ...removedCategories])
+    );
+
     const patch = mutateThreads(state, [threadId], null, (thr, msgs) => {
-      const addingCat = addLabelIds.find((id) => categoryIds.includes(id));
       const applyToSet = (existing: string[]) => {
         const setL = new Set(existing);
-        for (const r of removeLabelIds) setL.delete(r);
+        for (const r of effectiveRemoveIds) setL.delete(r);
         if (addingCat) {
           for (const c of categoryIds) setL.delete(c);
         }
@@ -964,13 +1459,19 @@ export const useMailStore = create<MailStoreState>((set, get) => ({
     persistState(get());
     if (targetThread) {
       runOAuthSync(targetThread.accountId, get, set, (token) =>
-        gmailApi.modifyThread(token, threadId, addLabelIds, removeLabelIds)
+        gmailApi.modifyThread(token, threadId, addLabelIds, effectiveRemoveIds)
       );
     }
   },
 
   moveThreadsToLabel(threadIds, targetLabelId) {
     const state = get();
+    const pairs = threadIds
+      .map((tid) => ({
+        threadId: tid,
+        accountId: state.threads[tid]?.accountId ?? '',
+      }))
+      .filter((x) => x.accountId);
     const patch = mutateThreads(
       state,
       threadIds,
@@ -999,6 +1500,11 @@ export const useMailStore = create<MailStoreState>((set, get) => ({
     );
     set(patch);
     persistState(get());
+    const addIds = targetLabelId !== 'ALL' ? [targetLabelId] : [];
+    const removeIds = ['INBOX', 'TRASH', 'SPAM'];
+    syncThreadsModifyRemote(pairs, get, set, (token, tid) =>
+      gmailApi.modifyThread(token, tid, addIds, removeIds)
+    );
   },
 
   emptyMailbox(view) {
@@ -1034,12 +1540,17 @@ export const useMailStore = create<MailStoreState>((set, get) => ({
   },
 
   createLabel(input) {
-    const color =
-      input.color ??
+    const fallbackColor =
       GMAIL_LABEL_COLORS[get().labels.length % GMAIL_LABEL_COLORS.length];
+    const color = input.color ?? fallbackColor;
+    const resolvedAccountId =
+      input.accountId ||
+      (get().activeAccountId !== 'ALL'
+        ? get().activeAccountId
+        : get().accounts[0]?.id ?? '');
     const newLabel: GmailLabel = {
       id: `lbl_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-      accountId: input.accountId,
+      accountId: resolvedAccountId,
       name: input.name.trim(),
       type: 'user',
       color: {
@@ -1052,48 +1563,64 @@ export const useMailStore = create<MailStoreState>((set, get) => ({
     set((s) => ({ labels: [...s.labels, newLabel] }));
     persistState(get());
 
-    runOAuthSync(input.accountId, get, set, async (token, account) => {
-      const remoteLabel = await gmailApi.createLabel(token, account.id, {
-        name: newLabel.name,
-        labelListVisibility: newLabel.labelListVisibility,
+    if (resolvedAccountId) {
+      runOAuthSync(resolvedAccountId, get, set, async (token, account) => {
+        const remoteLabel = await gmailApi.createLabel(token, account.id, {
+          name: newLabel.name,
+          labelListVisibility: newLabel.labelListVisibility,
+        });
+        const current = get();
+        const replaceId = (ids: string[]) =>
+          ids.map((id) => (id === newLabel.id ? remoteLabel.id : id));
+        const nextThreads: Record<string, EmailThread> = {};
+        for (const [tid, thr] of Object.entries(current.threads)) {
+          nextThreads[tid] = thr.labelIds.includes(newLabel.id)
+            ? { ...thr, labelIds: replaceId(thr.labelIds) }
+            : thr;
+        }
+        const nextMessages: Record<string, EmailMessage> = {};
+        for (const [mid, msg] of Object.entries(current.messages)) {
+          nextMessages[mid] = msg.labelIds.includes(newLabel.id)
+            ? { ...msg, labelIds: replaceId(msg.labelIds) }
+            : msg;
+        }
+        set({
+          labels: current.labels.map((l) =>
+            l.id === newLabel.id ? { ...l, id: remoteLabel.id } : l
+          ),
+          threads: nextThreads,
+          messages: nextMessages,
+          activeView:
+            current.activeView === newLabel.id ? remoteLabel.id : current.activeView,
+        });
+        persistState(get());
       });
-      const current = get();
-      const replaceId = (ids: string[]) =>
-        ids.map((id) => (id === newLabel.id ? remoteLabel.id : id));
-      const nextThreads: Record<string, EmailThread> = {};
-      for (const [tid, thr] of Object.entries(current.threads)) {
-        nextThreads[tid] = thr.labelIds.includes(newLabel.id)
-          ? { ...thr, labelIds: replaceId(thr.labelIds) }
-          : thr;
-      }
-      const nextMessages: Record<string, EmailMessage> = {};
-      for (const [mid, msg] of Object.entries(current.messages)) {
-        nextMessages[mid] = msg.labelIds.includes(newLabel.id)
-          ? { ...msg, labelIds: replaceId(msg.labelIds) }
-          : msg;
-      }
-      set({
-        labels: current.labels.map((l) =>
-          l.id === newLabel.id ? { ...l, id: remoteLabel.id } : l
-        ),
-        threads: nextThreads,
-        messages: nextMessages,
-        activeView:
-          current.activeView === newLabel.id ? remoteLabel.id : current.activeView,
-      });
-      persistState(get());
-    });
+    }
 
     return newLabel;
   },
 
   updateLabel(labelId, updates) {
+    const targetLabel = get().labels.find((l) => l.id === labelId);
     set((s) => ({
       labels: s.labels.map((l) =>
         l.id === labelId ? { ...l, ...updates } : l
       ),
     }));
     persistState(get());
+    if (
+      targetLabel?.accountId &&
+      (updates.name !== undefined || updates.labelListVisibility !== undefined)
+    ) {
+      runOAuthSync(targetLabel.accountId, get, set, async (token, account) => {
+        await gmailApi.updateLabel(token, account.id, labelId, {
+          ...(updates.name !== undefined ? { name: updates.name } : {}),
+          ...(updates.labelListVisibility !== undefined
+            ? { labelListVisibility: updates.labelListVisibility }
+            : {}),
+        });
+      });
+    }
   },
 
   deleteLabel(labelId) {
@@ -1118,7 +1645,7 @@ export const useMailStore = create<MailStoreState>((set, get) => ({
       activeView: state.activeView === labelId ? 'PRIMARY' : state.activeView,
     });
     persistState(get());
-    if (targetLabel) {
+    if (targetLabel?.accountId) {
       runOAuthSync(targetLabel.accountId, get, set, (token) =>
         gmailApi.deleteLabel(token, labelId)
       );
@@ -1136,9 +1663,14 @@ export const useMailStore = create<MailStoreState>((set, get) => ({
 
   createFilter(input) {
     const state = get();
+    const resolvedAccountId =
+      input.accountId ||
+      (state.activeAccountId !== 'ALL'
+        ? state.activeAccountId
+        : state.accounts[0]?.id ?? 'ALL');
     const newFilter: GmailFilter = {
       id: `flt_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-      accountId: input.accountId,
+      accountId: resolvedAccountId,
       name: input.name?.trim() || undefined,
       enabled: true,
       criteria: input.criteria,
@@ -1171,18 +1703,24 @@ export const useMailStore = create<MailStoreState>((set, get) => ({
     });
     persistState(get());
 
-    runOAuthSync(input.accountId, get, set, async (token, account) => {
-      const remoteFilter = await gmailApi.createFilter(token, account.id, {
-        criteria: newFilter.criteria,
-        action: newFilter.action,
+    const syncTargetAccountId =
+      resolvedAccountId === 'ALL'
+        ? state.accounts[0]?.id ?? ''
+        : resolvedAccountId;
+    if (syncTargetAccountId) {
+      runOAuthSync(syncTargetAccountId, get, set, async (token, account) => {
+        const remoteFilter = await gmailApi.createFilter(token, account.id, {
+          criteria: newFilter.criteria,
+          action: newFilter.action,
+        });
+        set({
+          filters: get().filters.map((f) =>
+            f.id === newFilter.id ? { ...f, id: remoteFilter.id } : f
+          ),
+        });
+        persistState(get());
       });
-      set({
-        filters: get().filters.map((f) =>
-          f.id === newFilter.id ? { ...f, id: remoteFilter.id } : f
-        ),
-      });
-      persistState(get());
-    });
+    }
 
     return { filter: newFilter, affectedThreadsCount };
   },
@@ -1197,15 +1735,22 @@ export const useMailStore = create<MailStoreState>((set, get) => ({
   },
 
   deleteFilter(filterId) {
-    const targetFilter = get().filters.find((f) => f.id === filterId);
+    const state = get();
+    const targetFilter = state.filters.find((f) => f.id === filterId);
     set((s) => ({
       filters: s.filters.filter((f) => f.id !== filterId),
     }));
     persistState(get());
     if (targetFilter) {
-      runOAuthSync(targetFilter.accountId, get, set, (token) =>
-        gmailApi.deleteFilter(token, filterId)
-      );
+      const targetAccountId =
+        targetFilter.accountId === 'ALL'
+          ? state.accounts[0]?.id ?? ''
+          : targetFilter.accountId;
+      if (targetAccountId) {
+        runOAuthSync(targetAccountId, get, set, (token) =>
+          gmailApi.deleteFilter(token, filterId)
+        );
+      }
     }
   },
 
@@ -1245,9 +1790,11 @@ export const useMailStore = create<MailStoreState>((set, get) => ({
 
   saveDraft(draft) {
     const state = get();
-    const now = Date.now();
     const account =
       state.accounts.find((a) => a.id === draft.accountId) ?? state.accounts[0];
+    if (!account) return draft.threadId ?? '';
+
+    const now = Date.now();
     const threadId = draft.threadId || `thr_draft_${now}`;
     const draftMsgId = draft.draftMessageId || `msg_draft_${now}`;
 
@@ -1273,6 +1820,7 @@ export const useMailStore = create<MailStoreState>((set, get) => ({
       isImportant: false,
       isDraft: true,
       isSent: false,
+      bodyLoaded: true,
       attachments: draft.attachments,
       headers: {},
       sizeBytes: Math.max(256, draft.bodyText.length),
@@ -1360,16 +1908,21 @@ export const useMailStore = create<MailStoreState>((set, get) => ({
 
   async sendEmail(draft) {
     const state = get();
-    const now = Date.now();
     const account =
       state.accounts.find((a) => a.id === draft.accountId) ?? state.accounts[0];
+    if (!account) {
+      throw new Error('Connect a Gmail account before sending email.');
+    }
+
+    const now = Date.now();
     const isScheduled = Boolean(draft.scheduledAt && draft.scheduledAt > now);
-    const threadId = draft.threadId || `thr_sent_${now}`;
-    const messageId = draft.draftMessageId || `msg_sent_${now}`;
+    let threadId = draft.threadId || `thr_sent_${now}`;
+    let messageId = draft.draftMessageId || `msg_sent_${now}`;
     const to = parseEmailList(draft.to);
     const cc = parseEmailList(draft.cc);
     const bcc = parseEmailList(draft.bcc);
 
+    const draftBodyLoaded = true;
     const newMessage: EmailMessage = {
       id: messageId,
       threadId,
@@ -1389,36 +1942,46 @@ export const useMailStore = create<MailStoreState>((set, get) => ({
       isImportant: false,
       isDraft: false,
       isSent: !isScheduled,
+      bodyLoaded: draftBodyLoaded,
       attachments: draft.attachments,
       headers: {},
       sizeBytes: Math.max(256, draft.bodyText.length),
     };
 
-    // If linked OAuth account and immediate send, send via Gmail API
     if (!isScheduled && account.mode === 'oauth') {
-      const token = await getValidAccessToken(account);
-      if (token) {
-        const existingThread = state.threads[threadId];
-        const prevMsg = existingThread?.messageIds.length
-          ? state.messages[
-              existingThread.messageIds[existingThread.messageIds.length - 1]
-            ]
-          : undefined;
-        await gmailApi.sendMessage(token, {
+      const existingThread = state.threads[threadId];
+      const prevMsg = existingThread?.messageIds.length
+        ? state.messages[
+            existingThread.messageIds[existingThread.messageIds.length - 1]
+          ]
+        : undefined;
+      const sentRes = await withValidToken(account.id, get, (token) =>
+        gmailApi.sendMessage(token, {
           from: newMessage.from,
           to,
           cc,
           bcc,
           subject: newMessage.subject,
           bodyText: newMessage.bodyText,
-          threadId: existingThread ? threadId : undefined,
+          threadId:
+            existingThread && !threadId.startsWith('thr_draft_')
+              ? threadId
+              : undefined,
           inReplyTo: prevMsg?.headers.messageId,
           references: prevMsg?.headers.references || prevMsg?.headers.messageId,
-        });
+        })
+      );
+      if (sentRes?.threadId) {
+        threadId = sentRes.threadId;
+        newMessage.threadId = sentRes.threadId;
+      }
+      if (sentRes?.id) {
+        messageId = sentRes.id;
+        newMessage.id = sentRes.id;
       }
     }
 
-    const nextAffinities = { ...state.affinities };
+    const nextAffinities = { ...get().affinities };
     for (const recipient of to) {
       const key = recipient.email.toLowerCase();
       nextAffinities[key] = recordSenderEngagement(
@@ -1430,8 +1993,9 @@ export const useMailStore = create<MailStoreState>((set, get) => ({
       );
     }
 
-    const existingThread = state.threads[threadId];
-    const nextMessages = { ...state.messages, [messageId]: newMessage };
+    const latestState = get();
+    const existingThread = latestState.threads[threadId];
+    const nextMessages = { ...latestState.messages, [messageId]: newMessage };
     const threadMsgs = existingThread
       ? [
           ...existingThread.messageIds
@@ -1470,14 +2034,13 @@ export const useMailStore = create<MailStoreState>((set, get) => ({
       threadMsgs
     );
 
-    // Sending a reply clears DRAFT label on thread if no drafts remain
     if (!threadMsgs.some((m) => m.isDraft)) {
       synced.labelIds = synced.labelIds.filter((l) => l !== 'DRAFT');
     }
 
     set({
       messages: nextMessages,
-      threads: { ...state.threads, [threadId]: synced },
+      threads: { ...latestState.threads, [threadId]: synced },
       affinities: nextAffinities,
     });
     persistState(get());
@@ -1649,8 +2212,10 @@ export const useMailStore = create<MailStoreState>((set, get) => ({
     const account =
       state.accounts.find((a) => a.id === incomingMessage.accountId) ??
       state.accounts[0];
+    if (!account) {
+      throw new Error('No connected account available for incoming message.');
+    }
 
-    // 1. Apply user filters & blocked sender rules
     const filterOutcome = evaluateFiltersForIncomingMessage(
       incomingMessage,
       state.filters,
@@ -1659,10 +2224,8 @@ export const useMailStore = create<MailStoreState>((set, get) => ({
     );
     const processedMsg = filterOutcome.message;
 
-    // 2. Extract Magic Cue entities locally on device
     const extractedCues = aiEngine.extractMagicCues(processedMsg);
 
-    // 3. Insert into thread (or create new thread)
     const threadId = targetThreadId || processedMsg.threadId;
     const existingThread = state.threads[threadId];
     const msgForThread: EmailMessage = { ...processedMsg, threadId };
@@ -1724,7 +2287,6 @@ export const useMailStore = create<MailStoreState>((set, get) => ({
       threadMsgs
     );
 
-    // 4. Smart Selective Notification evaluation
     const decision = await evaluateEmailNotificationAsync(
       msgForThread,
       nextThread,
@@ -1746,7 +2308,6 @@ export const useMailStore = create<MailStoreState>((set, get) => ({
       }
     );
 
-    // Record received engagement
     const senderKey = msgForThread.from.email.toLowerCase();
     const nextAffinity = recordSenderEngagement(
       state.affinities[senderKey],
@@ -1770,21 +2331,6 @@ export const useMailStore = create<MailStoreState>((set, get) => ({
     }
 
     return decision;
-  },
-
-  async simulateIncomingEmail(presetId) {
-    const preset = SIMULATOR_PRESETS.find((p) => p.id === presetId);
-    if (!preset) return null;
-    const state = get();
-    const targetAccount =
-      state.accounts.find((a) => a.id === state.activeAccountId) ??
-      state.accounts[0];
-    const { message, targetThreadId } = preset.buildMessage(
-      targetAccount.id,
-      targetAccount.email,
-      Date.now()
-    );
-    return get().ingestIncomingMessage(message, targetThreadId);
   },
 
   submitNotificationFeedback(decisionId, feedback) {
@@ -1870,8 +2416,9 @@ export const useMailStore = create<MailStoreState>((set, get) => ({
       accessToken: tokens.accessToken,
       refreshToken: tokens.refreshToken,
       tokenExpiresAt: expiresAt,
-      historyId: profile.historyId,
       lastSyncedAt: Date.now(),
+      fullSyncComplete: false,
+      totalThreadsEstimate: profile.threadsTotal,
     };
 
     set((s) => ({
@@ -1880,23 +2427,142 @@ export const useMailStore = create<MailStoreState>((set, get) => ({
         newAccount,
       ],
       activeAccountId: accountId,
+      syncError: null,
     }));
     persistState(get());
-    await get().syncActiveAccount();
+    void get().syncActiveAccount();
     return newAccount;
+  },
+
+  async removeAccount(accountId) {
+    cancelAccountSync(accountId);
+    await clearAccountTokens(accountId);
+
+    const state = get();
+    const remainingAccounts = state.accounts.filter((a) => a.id !== accountId);
+    const removedLabelIds = new Set(
+      state.labels.filter((l) => l.accountId === accountId).map((l) => l.id)
+    );
+
+    const nextLabels = state.labels.filter((l) => l.accountId !== accountId);
+    const nextThreads: Record<string, EmailThread> = {};
+    for (const [tid, thr] of Object.entries(state.threads)) {
+      if (thr.accountId !== accountId) {
+        nextThreads[tid] = thr;
+      }
+    }
+
+    const nextMessages: Record<string, EmailMessage> = {};
+    for (const [mid, msg] of Object.entries(state.messages)) {
+      if (msg.accountId !== accountId) {
+        nextMessages[mid] = msg;
+      }
+    }
+
+    const nextFilters = state.filters.filter((f) => f.accountId !== accountId);
+    const nextNotificationLog = state.notificationLog.filter(
+      (n) => n.accountId !== accountId
+    );
+    const nextViewPageTokens: Record<string, string | undefined> = {};
+    for (const [key, val] of Object.entries(state.viewPageTokens)) {
+      if (!key.startsWith(`${accountId}:`)) {
+        nextViewPageTokens[key] = val;
+      }
+    }
+
+    const nextSummarizing: Record<string, boolean> = {};
+    for (const [tid, v] of Object.entries(state.summarizingThreadIds)) {
+      if (nextThreads[tid]) nextSummarizing[tid] = v;
+    }
+    const nextLoadingBody: Record<string, boolean> = {};
+    for (const [tid, v] of Object.entries(state.loadingBodyThreadIds)) {
+      if (nextThreads[tid]) nextLoadingBody[tid] = v;
+    }
+
+    const nextActiveBanner =
+      state.activeBanner?.accountId === accountId ? null : state.activeBanner;
+
+    let nextUndo = state.undoAction;
+    if (nextUndo) {
+      const touchesRemoved = Object.values(
+        nextUndo.restoreSnapshot.threads
+      ).some((t) => t.accountId === accountId);
+      if (touchesRemoved) {
+        nextUndo = null;
+      }
+    }
+
+    let nextActiveAccountId = state.activeAccountId;
+    if (remainingAccounts.length === 0) {
+      nextActiveAccountId = 'ALL';
+    } else if (state.activeAccountId === accountId) {
+      nextActiveAccountId =
+        remainingAccounts.length === 1 ? remainingAccounts[0].id : 'ALL';
+    }
+
+    const nextActiveView = removedLabelIds.has(state.activeView)
+      ? 'PRIMARY'
+      : state.activeView;
+
+    set({
+      accounts: remainingAccounts,
+      activeAccountId: nextActiveAccountId,
+      activeView: nextActiveView,
+      labels: nextLabels,
+      threads: nextThreads,
+      messages: nextMessages,
+      filters: nextFilters,
+      notificationLog: nextNotificationLog,
+      activeBanner: nextActiveBanner,
+      selectedThreadIds: state.selectedThreadIds.filter(
+        (tid) => Boolean(nextThreads[tid])
+      ),
+      summarizingThreadIds: nextSummarizing,
+      loadingBodyThreadIds: nextLoadingBody,
+      undoAction: nextUndo,
+      viewPageTokens: nextViewPageTokens,
+      syncError: remainingAccounts.length === 0 ? null : state.syncError,
+      syncProgress: remainingAccounts.length === 0 ? null : state.syncProgress,
+    });
+
+    if (remainingAccounts.length === 0) {
+      // Keep user preferences and non-account filters intact while guaranteeing zero stale account data on disk
+      await flushPersistedState(toPersistedState(get()));
+    } else {
+      await flushPersistedState(toPersistedState(get()));
+    }
   },
 
   async syncActiveAccount() {
     const state = get();
-    set({ isSyncing: true, syncError: null });
+    const targetAccounts =
+      state.activeAccountId === 'ALL'
+        ? state.accounts
+        : state.accounts.filter((a) => a.id === state.activeAccountId);
+
+    if (targetAccounts.length === 0) {
+      set({ isSyncing: false, syncError: null, syncProgress: null });
+      return;
+    }
+
+    set({
+      isSyncing: true,
+      syncError: null,
+      syncProgress: { synced: 0, phase: 'Connecting to Gmail…' },
+    });
+
+    const fullSyncStarts: Array<{
+      accountId: string;
+      generation: number;
+      signal: AbortSignal;
+    }> = [];
+
     try {
       const now = Date.now();
-      // Wake any expired snoozes
       const woken = wakeExpiredSnoozes(state.threads, now);
-      // Promote any due scheduled sends
       const dueScheduled = getDueScheduledMessages(state.messages, now);
       let nextThreads = woken.threads;
-      let nextMessages = { ...state.messages };
+      const nextMessages = { ...state.messages };
 
       for (const sm of dueScheduled) {
         const sentLabels = sm.labelIds.filter((l) => l !== 'SCHEDULED');
@@ -1920,100 +2586,642 @@ export const useMailStore = create<MailStoreState>((set, get) => ({
         }
       }
 
-      const targetAccounts =
-        state.activeAccountId === 'ALL'
-          ? state.accounts
-          : state.accounts.filter((a) => a.id === state.activeAccountId);
-
-      const oauthAccounts = targetAccounts.filter((a) => a.mode === 'oauth');
-      let updatedLabels = [...state.labels];
-      let updatedFilters = [...state.filters];
-
-      for (const acc of oauthAccounts) {
-        const token = await getValidAccessToken(acc);
-        if (!token) continue;
-
-        const [remoteLabels, remoteFilters, listRes] = await Promise.all([
-          gmailApi.listLabels(token, acc.id),
-          gmailApi.listFilters(token, acc.id).catch(() => []),
-          gmailApi.listThreads(token, { maxResults: 25 }),
-        ]);
-
-        const userRemoteLabels = remoteLabels.filter((l) => l.type === 'user');
-        updatedLabels = [
-          ...updatedLabels.filter((l) => l.accountId !== acc.id),
-          ...userRemoteLabels,
-        ];
-        if (remoteFilters.length > 0) {
-          updatedFilters = [
-            ...updatedFilters.filter((f) => f.accountId !== acc.id),
-            ...remoteFilters,
-          ];
-        }
-
-        const fetched = await Promise.all(
-          listRes.threads.map((t) => gmailApi.getThread(token, acc.id, t.id))
-        );
-
-        const nextT = { ...nextThreads };
-        for (const item of fetched) {
-          const cues = item.messages.flatMap((m) =>
-            aiEngine.extractMagicCues(m)
-          );
-          nextT[item.thread.id] = {
-            ...item.thread,
-            magicCues: cues,
-          };
-          for (const m of item.messages) {
-            nextMessages[m.id] = m;
-          }
-        }
-        nextThreads = nextT;
+      if (woken.wokenIds.length > 0 || dueScheduled.length > 0) {
+        set({ threads: nextThreads, messages: nextMessages });
       }
 
-      set((s) => ({
-        threads: nextThreads,
-        messages: nextMessages,
-        labels: updatedLabels,
-        filters: updatedFilters,
-        accounts: s.accounts.map((a) => ({ ...a, lastSyncedAt: now })),
-        isSyncing: false,
-      }));
+      for (const acc of targetAccounts) {
+        const { generation, signal } = ensureAccountSyncContext(acc.id);
+        if (isSyncCancelled(acc.id, generation, get)) continue;
+
+        // Step A1: Profile + Labels + Filters
+        const [profile, remoteLabels, remoteFilters] = await Promise.all([
+          withValidToken(acc.id, get, (token) =>
+            gmailApi.getProfile(token, signal)
+          ),
+          withValidToken(acc.id, get, (token) =>
+            gmailApi.listLabels(token, acc.id, signal)
+          ),
+          withValidToken(acc.id, get, (token) =>
+            gmailApi.listFilters(token, acc.id, signal)
+          ).catch(() => null),
+        ]);
+
+        if (isSyncCancelled(acc.id, generation, get)) continue;
+
+        const userRemoteLabels = remoteLabels.filter((l) => l.type === 'user');
+        set((s) => ({
+          labels: [
+            ...s.labels.filter((l) => l.accountId !== acc.id),
+            ...userRemoteLabels,
+          ],
+          filters:
+            remoteFilters !== null
+              ? [
+                  ...s.filters.filter((f) => f.accountId !== acc.id),
+                  ...remoteFilters,
+                ]
+              : s.filters,
+          accounts: s.accounts.map((a) =>
+            a.id === acc.id
+              ? { ...a, totalThreadsEstimate: profile.threadsTotal }
+              : a
+          ),
+        }));
+
+        // Step A2: Incremental History sync if we have a saved historyId
+        if (acc.historyId) {
+          set({
+            syncProgress: {
+              synced: countAccountThreads(get().threads, acc.id),
+              total: profile.threadsTotal,
+              phase: 'Checking recent changes…',
+            },
+          });
+
+          try {
+            const changedThreadIds = new Set<string>();
+            let histPageToken: string | undefined;
+            do {
+              const histRes = await withValidToken(acc.id, get, (token) =>
+                gmailApi.listHistory(token, acc.historyId!, {
+                  pageToken: histPageToken,
+                  signal,
+                })
+              );
+              for (const rec of histRes.history) {
+                for (const item of rec.messagesAdded ?? []) {
+                  if (item.message?.threadId) changedThreadIds.add(item.message.threadId);
+                }
+                for (const item of rec.messagesDeleted ?? []) {
+                  if (item.message?.threadId) changedThreadIds.add(item.message.threadId);
+                }
+                for (const item of rec.labelsAdded ?? []) {
+                  if (item.message?.threadId) changedThreadIds.add(item.message.threadId);
+                }
+                for (const item of rec.labelsRemoved ?? []) {
+                  if (item.message?.threadId) changedThreadIds.add(item.message.threadId);
+                }
+              }
+              histPageToken = histRes.nextPageToken;
+            } while (histPageToken && !isSyncCancelled(acc.id, generation, get));
+
+            if (
+              changedThreadIds.size > 0 &&
+              !isSyncCancelled(acc.id, generation, get)
+            ) {
+              await fetchThreadsBatched({
+                accountId: acc.id,
+                items: Array.from(changedThreadIds).map((id) => ({ id })),
+                format: 'full',
+                requireFullBody: true,
+                forceRefetch: true,
+                batchSize: 12,
+                concurrency: 5,
+                signal,
+                generation,
+                getState: get,
+                onBatch: (fetched, deletedIds) => {
+                  if (isSyncCancelled(acc.id, generation, get)) return;
+                  set((s) => {
+                    const merged = mergeFetchedBatchIntoState(
+                      s,
+                      fetched,
+                      deletedIds,
+                      acc.id
+                    );
+                    return {
+                      threads: merged.threads,
+                      messages: merged.messages,
+                      accounts: s.accounts.map((a) =>
+                        a.id === acc.id
+                          ? { ...a, syncedThreadsCount: merged.syncedThreadsCount }
+                          : a
+                      ),
+                    };
+                  });
+                  persistState(get());
+                },
+              });
+            }
+          } catch (histErr) {
+            // 404 means historyId expired; fall through cleanly to priority list refresh
+            if (
+              !(histErr instanceof GmailApiError && histErr.status === 404) &&
+              !(histErr instanceof Error && histErr.name === 'AbortError')
+            ) {
+              throw histErr;
+            }
+          }
+        }
+
+        if (isSyncCancelled(acc.id, generation, get)) continue;
+
+        // Step A3: Priority Views so Primary, Inbox & active mailbox populate immediately
+        const activeView = get().activeView;
+        const activeViewQuery =
+          activeView !== 'PRIMARY' &&
+          activeView !== 'ALL_INBOXES' &&
+          activeView !== 'INBOX' &&
+          activeView !== 'ALL'
+            ? buildGmailListParams(activeView)
+            : null;
+
+        const [primaryList, inboxList, allList, activeViewList] =
+          await Promise.all([
+            withValidToken(acc.id, get, (token) =>
+              gmailApi.listThreads(token, {
+                labelIds: ['INBOX', 'CATEGORY_PERSONAL'],
+                maxResults: 50,
+                signal,
+              })
+            ),
+            withValidToken(acc.id, get, (token) =>
+              gmailApi.listThreads(token, {
+                labelIds: ['INBOX'],
+                maxResults: 50,
+                signal,
+              })
+            ),
+            withValidToken(acc.id, get, (token) =>
+              gmailApi.listThreads(token, {
+                maxResults: 50,
+                includeSpamTrash: true,
+                signal,
+              })
+            ),
+            activeViewQuery
+              ? withValidToken(acc.id, get, (token) =>
+                  gmailApi.listThreads(token, {
+                    ...activeViewQuery,
+                    maxResults: 50,
+                    signal,
+                  })
+                )
+              : Promise.resolve(null),
+          ]);
+
+        if (isSyncCancelled(acc.id, generation, get)) continue;
+
+        set((s) => ({
+          viewPageTokens: {
+            ...s.viewPageTokens,
+            [`${acc.id}:PRIMARY`]:
+              primaryList.nextPageToken ?? inboxList.nextPageToken,
+            [`${acc.id}:ALL_INBOXES`]: inboxList.nextPageToken,
+            [`${acc.id}:INBOX`]: inboxList.nextPageToken,
+            [`${acc.id}:ALL`]: allList.nextPageToken,
+            ...(activeViewQuery && activeViewList
+              ? { [`${acc.id}:${activeView}`]: activeViewList.nextPageToken }
+              : {}),
+          },
+        }));
+
+        const priorityItems = [
+          ...primaryList.threads,
+          ...(activeViewList?.threads ?? []),
+          ...inboxList.threads,
+          ...allList.threads,
+        ];
+
+        set({
+          syncProgress: {
+            synced: countAccountThreads(get().threads, acc.id),
+            total: profile.threadsTotal,
+            phase: 'Syncing Primary & recent mail…',
+          },
+        });
+
+        await fetchThreadsBatched({
+          accountId: acc.id,
+          items: priorityItems,
+          format: 'full',
+          requireFullBody: true,
+          batchSize: 12,
+          concurrency: 5,
+          signal,
+          generation,
+          getState: get,
+          onBatch: (fetched, deletedIds) => {
+            if (isSyncCancelled(acc.id, generation, get)) return;
+            set((s) => {
+              const merged = mergeFetchedBatchIntoState(
+                s,
+                fetched,
+                deletedIds,
+                acc.id
+              );
+              return {
+                threads: merged.threads,
+                messages: merged.messages,
+                accounts: s.accounts.map((a) =>
+                  a.id === acc.id
+                    ? { ...a, syncedThreadsCount: merged.syncedThreadsCount }
+                    : a
+                ),
+                syncProgress: {
+                  synced: merged.syncedThreadsCount,
+                  total: profile.threadsTotal,
+                  phase: 'Syncing Primary & recent mail…',
+                },
+              };
+            });
+            persistState(get());
+          },
+        });
+
+        if (isSyncCancelled(acc.id, generation, get)) continue;
+
+        const latestSyncedCount = countAccountThreads(get().threads, acc.id);
+        set((s) => ({
+          accounts: s.accounts.map((a) =>
+            a.id === acc.id
+              ? {
+                  ...a,
+                  historyId: profile.historyId,
+                  lastSyncedAt: Date.now(),
+                  totalThreadsEstimate: profile.threadsTotal,
+                  syncedThreadsCount: latestSyncedCount,
+                }
+              : a
+          ),
+        }));
+        persistState(get());
+
+        const refreshedAcc = get().accounts.find((a) => a.id === acc.id);
+        if (
+          refreshedAcc &&
+          !refreshedAcc.fullSyncComplete &&
+          !activeFullSyncAccounts.has(acc.id)
+        ) {
+          fullSyncStarts.push({ accountId: acc.id, generation, signal });
+        }
+      }
+
+      set({ isSyncing: false });
+      if (fullSyncStarts.length === 0 && activeFullSyncAccounts.size === 0) {
+        set({ syncProgress: null });
+      }
       persistState(get());
+
+      // Step A4: Non-blocking Phase B background full mailbox sync
+      for (const item of fullSyncStarts) {
+        void runFullAccountSync(
+          item.accountId,
+          item.generation,
+          item.signal,
+          get,
+          set
+        );
+      }
     } catch (err) {
+      if (err instanceof Error && err.name === 'AbortError') {
+        set({
+          isSyncing: false,
+          syncProgress: activeFullSyncAccounts.size > 0 ? get().syncProgress : null,
+        });
+        return;
+      }
       set({
         isSyncing: false,
+        syncProgress: null,
         syncError: err instanceof Error ? err.message : 'Sync failed',
       });
     }
   },
 
-  async resetDemoData() {
-    await storageAdapter.clearAll();
-    const seed = createSeedDataset();
-    set({
-      hydrated: true,
-      accounts: seed.accounts,
-      activeAccountId: 'ALL',
-      activeView: 'PRIMARY',
-      labels: seed.labels,
-      threads: seed.threads,
-      messages: seed.messages,
-      filters: seed.filters,
-      vipSenders: seed.vipSenders,
-      blockedSenders: seed.blockedSenders,
-      affinities: seed.affinities,
-      notificationLog: seed.notificationLog,
-      activeBanner: null,
-      settings: seed.settings,
-      notificationSettings: seed.notificationSettings,
-      searchQuery: '',
-      searchChips: {},
-      selectedThreadIds: [],
-      undoAction: null,
-      syncError: null,
-    });
-    persistState(get());
-    void get().refreshAICapabilities();
+  async syncMailboxView(viewId) {
+    const queryParams = buildGmailListParams(viewId);
+    if (!queryParams) return;
+
+    const state = get();
+    const targetAccounts =
+      viewId === 'ALL_INBOXES' || state.activeAccountId === 'ALL'
+        ? state.accounts
+        : state.accounts.filter((a) => a.id === state.activeAccountId);
+
+    if (targetAccounts.length === 0) return;
+
+    try {
+      for (const acc of targetAccounts) {
+        const { generation, signal } = ensureAccountSyncContext(acc.id);
+        if (isSyncCancelled(acc.id, generation, get)) continue;
+
+        let listRes = await withValidToken(acc.id, get, (token) =>
+          gmailApi.listThreads(token, {
+            ...queryParams,
+            maxResults: 50,
+            signal,
+          })
+        );
+
+        // Fallback for Gmail accounts where Inbox categories/tabs are not active
+        if (viewId === 'PRIMARY' && listRes.threads.length === 0) {
+          listRes = await withValidToken(acc.id, get, (token) =>
+            gmailApi.listThreads(token, {
+              labelIds: ['INBOX'],
+              maxResults: 50,
+              signal,
+            })
+          );
+        }
+
+        if (isSyncCancelled(acc.id, generation, get)) continue;
+
+        set((s) => ({
+          viewPageTokens: {
+            ...s.viewPageTokens,
+            [`${acc.id}:${viewId}`]: listRes.nextPageToken,
+          },
+        }));
+
+        await fetchThreadsBatched({
+          accountId: acc.id,
+          items: listRes.threads,
+          format: (idx) => (idx < 25 ? 'full' : 'metadata'),
+          requireFullBody: false,
+          batchSize: 15,
+          concurrency: 5,
+          signal,
+          generation,
+          getState: get,
+          onBatch: (fetched, deletedIds) => {
+            if (isSyncCancelled(acc.id, generation, get)) return;
+            set((s) => {
+              const merged = mergeFetchedBatchIntoState(
+                s,
+                fetched,
+                deletedIds,
+                acc.id
+              );
+              return {
+                threads: merged.threads,
+                messages: merged.messages,
+                accounts: s.accounts.map((a) =>
+                  a.id === acc.id
+                    ? { ...a, syncedThreadsCount: merged.syncedThreadsCount }
+                    : a
+                ),
+              };
+            });
+            persistState(get());
+          },
+        });
+      }
+    } catch (err) {
+      if (err instanceof Error && err.name === 'AbortError') return;
+      set({
+        syncError: err instanceof Error ? err.message : 'View sync failed',
+      });
+    }
+  },
+
+  async loadMoreForActiveView() {
+    const state = get();
+    const viewId = state.activeView;
+    const queryParams = buildGmailListParams(viewId);
+    const targetAccounts =
+      viewId === 'ALL_INBOXES' || state.activeAccountId === 'ALL'
+        ? state.accounts
+        : state.accounts.filter((a) => a.id === state.activeAccountId);
+
+    if (targetAccounts.length === 0) return;
+
+    let handledAnyViewPage = false;
+
+    if (queryParams) {
+      for (const acc of targetAccounts) {
+        const pageKey = `${acc.id}:${viewId}`;
+        const pageToken = state.viewPageTokens[pageKey];
+        if (!pageToken) continue;
+
+        handledAnyViewPage = true;
+        const { generation, signal } = ensureAccountSyncContext(acc.id);
+        set({ isSyncing: true, syncError: null });
+
+        try {
+          const listRes = await withValidToken(acc.id, get, (token) =>
+            gmailApi.listThreads(token, {
+              ...queryParams,
+              maxResults: 50,
+              pageToken,
+              signal,
+            })
+          );
+
+          if (isSyncCancelled(acc.id, generation, get)) continue;
+
+          set((s) => ({
+            viewPageTokens: {
+              ...s.viewPageTokens,
+              [pageKey]: listRes.nextPageToken,
+            },
+          }));
+
+          await fetchThreadsBatched({
+            accountId: acc.id,
+            items: listRes.threads,
+            format: (idx) => (idx < 25 ? 'full' : 'metadata'),
+            requireFullBody: false,
+            batchSize: 15,
+            concurrency: 5,
+            signal,
+            generation,
+            getState: get,
+            onBatch: (fetched, deletedIds) => {
+              if (isSyncCancelled(acc.id, generation, get)) return;
+              set((s) => {
+                const merged = mergeFetchedBatchIntoState(
+                  s,
+                  fetched,
+                  deletedIds,
+                  acc.id
+                );
+                return {
+                  threads: merged.threads,
+                  messages: merged.messages,
+                  accounts: s.accounts.map((a) =>
+                    a.id === acc.id
+                      ? { ...a, syncedThreadsCount: merged.syncedThreadsCount }
+                      : a
+                  ),
+                };
+              });
+              persistState(get());
+            },
+          });
+        } catch (err) {
+          if (!(err instanceof Error && err.name === 'AbortError')) {
+            set({
+              syncError:
+                err instanceof Error ? err.message : 'Failed loading older mail',
+            });
+          }
+        } finally {
+          set({ isSyncing: false });
+        }
+      }
+    }
+
+    if (!handledAnyViewPage) {
+      for (const acc of targetAccounts) {
+        if (!acc.fullSyncComplete && !activeFullSyncAccounts.has(acc.id)) {
+          const { generation, signal } = ensureAccountSyncContext(acc.id);
+          void runFullAccountSync(acc.id, generation, signal, get, set);
+        }
+      }
+    }
+  },
+
+  async loadThreadBody(threadId) {
+    const state = get();
+    const thread = state.threads[threadId];
+    if (!thread) return;
+    if (state.loadingBodyThreadIds[threadId]) return;
+
+    const needsBody =
+      thread.messageIds.length === 0 ||
+      thread.messageIds.some((mid) => state.messages[mid]?.bodyLoaded === false);
+    if (!needsBody) return;
+
+    const account = state.accounts.find((a) => a.id === thread.accountId);
+    if (!account) return;
+
+    const { generation, signal } = ensureAccountSyncContext(account.id);
+    set((s) => ({
+      loadingBodyThreadIds: { ...s.loadingBodyThreadIds, [threadId]: true },
+    }));
+
+    try {
+      const fullBundle = await withValidToken(account.id, get, (token) =>
+        gmailApi.getThread(token, account.id, threadId, 'full', signal)
+      );
+
+      if (isSyncCancelled(account.id, generation, get)) return;
+
+      const cues = fullBundle.messages.flatMap((m) =>
+        aiEngine.extractMagicCues(m)
+      );
+
+      set((s) => {
+        const currentThr = s.threads[threadId];
+        const nextMsgs = { ...s.messages };
+        for (const m of fullBundle.messages) {
+          nextMsgs[m.id] = { ...m, bodyLoaded: true };
+        }
+        const nextLoading = { ...s.loadingBodyThreadIds };
+        delete nextLoading[threadId];
+
+        return {
+          messages: nextMsgs,
+          threads: {
+            ...s.threads,
+            [threadId]: {
+              ...fullBundle.thread,
+              isMuted: currentThr?.isMuted ?? false,
+              snoozedUntil: currentThr?.snoozedUntil,
+              summary: currentThr?.summary,
+              magicCues:
+                cues.length > 0 ? cues : currentThr?.magicCues ?? [],
+            },
+          },
+          loadingBodyThreadIds: nextLoading,
+        };
+      });
+      persistState(get());
+    } catch (err) {
+      set((s) => {
+        const nextLoading = { ...s.loadingBodyThreadIds };
+        delete nextLoading[threadId];
+        return {
+          loadingBodyThreadIds: nextLoading,
+          ...(err instanceof Error && err.name === 'AbortError'
+            ? {}
+            : {
+                syncError:
+                  err instanceof Error ? err.message : 'Failed to load message body',
+              }),
+        };
+      });
+    }
+  },
+
+  async searchRemoteGmail(query) {
+    const trimmed = query.trim();
+    if (!trimmed) return;
+
+    const state = get();
+    const targetAccounts =
+      state.activeAccountId === 'ALL'
+        ? state.accounts
+        : state.accounts.filter((a) => a.id === state.activeAccountId);
+
+    if (targetAccounts.length === 0) return;
+
+    set({ isSyncing: true, syncError: null });
+    const includeSpamTrash = /\bin:(anywhere|spam|trash)\b/i.test(trimmed);
+
+    try {
+      for (const acc of targetAccounts) {
+        const { generation, signal } = ensureAccountSyncContext(acc.id);
+        if (isSyncCancelled(acc.id, generation, get)) continue;
+
+        const listRes = await withValidToken(acc.id, get, (token) =>
+          gmailApi.listThreads(token, {
+            q: trimmed,
+            maxResults: 40,
+            includeSpamTrash,
+            signal,
+          })
+        );
+
+        if (isSyncCancelled(acc.id, generation, get)) continue;
+
+        await fetchThreadsBatched({
+          accountId: acc.id,
+          items: listRes.threads,
+          format: (idx) => (idx < 20 ? 'full' : 'metadata'),
+          requireFullBody: false,
+          batchSize: 15,
+          concurrency: 5,
+          signal,
+          generation,
+          getState: get,
+          onBatch: (fetched, deletedIds) => {
+            if (isSyncCancelled(acc.id, generation, get)) return;
+            set((s) => {
+              const merged = mergeFetchedBatchIntoState(
+                s,
+                fetched,
+                deletedIds,
+                acc.id
+              );
+              return {
+                threads: merged.threads,
+                messages: merged.messages,
+                accounts: s.accounts.map((a) =>
+                  a.id === acc.id
+                    ? { ...a, syncedThreadsCount: merged.syncedThreadsCount }
+                    : a
+                ),
+              };
+            });
+            persistState(get());
+          },
+        });
+      }
+      set({ isSyncing: false });
+    } catch (err) {
+      if (err instanceof Error && err.name === 'AbortError') {
+        set({ isSyncing: false });
+        return;
+      }
+      set({
+        isSyncing: false,
+        syncError: err instanceof Error ? err.message : 'Remote search failed',
+      });
+    }
   },
 }));
+
+export { clearPersistedState };

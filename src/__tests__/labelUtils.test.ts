@@ -5,7 +5,7 @@ import {
   getThreadsForMailbox,
   wakeExpiredSnoozes,
 } from '@/services/labels/labelUtils';
-import { createSeedDataset } from '@/services/storage/seedData';
+import { createSeedDataset } from './fixtures/seedData';
 
 describe('labelUtils', () => {
   const now = 1_796_218_469_000;

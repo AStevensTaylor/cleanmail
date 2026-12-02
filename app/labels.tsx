@@ -42,9 +42,7 @@ export default function LabelsScreen() {
     .sort((a, b) => a.name.localeCompare(b.name));
 
   const targetAccountId =
-    activeAccountId === 'ALL'
-      ? accounts[0]?.id ?? 'acc_personal'
-      : activeAccountId;
+    activeAccountId === 'ALL' ? accounts[0]?.id ?? '' : activeAccountId;
 
   const resetForm = () => {
     setEditingId(null);
@@ -58,6 +56,10 @@ export default function LabelsScreen() {
     const clean = name.trim();
     if (!clean) {
       Alert.alert('Label name required', 'Enter a label or nested path like Work/Legal.');
+      return;
+    }
+    if (!editingId && !targetAccountId) {
+      Alert.alert('No account connected', 'Connect a Gmail account in Settings first.');
       return;
     }
 

@@ -1,5 +1,6 @@
 import React from 'react';
 import {
+  ActivityIndicator,
   Modal,
   Pressable,
   ScrollView,
@@ -34,6 +35,7 @@ export default function ThreadDetailScreen() {
   const settings = useMailStore((s) => s.settings);
   const blockedSenders = useMailStore((s) => s.blockedSenders);
   const summarizingThreadIds = useMailStore((s) => s.summarizingThreadIds);
+  const loadingBodyThreadIds = useMailStore((s) => s.loadingBodyThreadIds);
 
   const setThreadsRead = useMailStore((s) => s.setThreadsRead);
   const archiveThreads = useMailStore((s) => s.archiveThreads);
@@ -51,6 +53,7 @@ export default function ThreadDetailScreen() {
   const deleteDraft = useMailStore((s) => s.deleteDraft);
   const cancelScheduledSend = useMailStore((s) => s.cancelScheduledSend);
   const summarizeThread = useMailStore((s) => s.summarizeThread);
+  const loadThreadBody = useMailStore((s) => s.loadThreadBody);
 
   const thread = id ? threads[id] : undefined;
   const threadMessages: EmailMessage[] = React.useMemo(() => {
@@ -70,13 +73,21 @@ export default function ThreadDetailScreen() {
   const [filterOpen, setFilterOpen] = React.useState(false);
   const [smartReplies, setSmartReplies] = React.useState<string[]>([]);
 
-  // Mark as read on open & auto-summarize if enabled
+  const isLoadingBody = Boolean(thread && loadingBodyThreadIds[thread.id]);
+  const wasLoadingBodyRef = React.useRef(false);
+
+  // Mark as read on open, lazily fetch full body if only metadata was synced, & auto-summarize
   React.useEffect(() => {
     if (!thread) return;
     if (thread.isUnread) {
       setThreadsRead([thread.id], false);
     }
-    if (settings.autoSummarizeThreads) {
+    const needsBody =
+      threadMessages.length === 0 ||
+      threadMessages.some((m) => m.bodyLoaded === false);
+    if (needsBody) {
+      void loadThreadBody(thread.id);
+    } else if (settings.autoSummarizeThreads) {
       void summarizeThread(thread.id);
     }
     // Expand latest message by default
@@ -85,6 +96,19 @@ export default function ThreadDetailScreen() {
       setExpandedMsgIds((prev) => ({ ...prev, [latest.id]: true }));
     }
   }, [thread?.id]);
+
+  React.useEffect(() => {
+    if (wasLoadingBodyRef.current && !isLoadingBody && thread) {
+      if (settings.autoSummarizeThreads) {
+        void summarizeThread(thread.id, true);
+      }
+      const latest = threadMessages[threadMessages.length - 1];
+      if (latest) {
+        setExpandedMsgIds((prev) => ({ ...prev, [latest.id]: true }));
+      }
+    }
+    wasLoadingBodyRef.current = isLoadingBody;
+  }, [isLoadingBody, thread?.id]);
 
   const allThreadsList = React.useMemo(
     () => Object.values(threads),
@@ -506,11 +530,25 @@ export default function ThreadDetailScreen() {
 
                 {isExpanded && (
                   <View style={styles.msgBodyWrap}>
-                    <EmailBodyView
-                      bodyText={msg.bodyText}
-                      bodyHtml={msg.bodyHtml}
-                      blockRemoteImages={settings.blockRemoteImages}
-                    />
+                    {loadingBodyThreadIds[thread.id] && msg.bodyLoaded === false ? (
+                      <View style={styles.loadingBodyWrap}>
+                        <ActivityIndicator size="small" color={theme.primary} />
+                        <Text
+                          style={[
+                            styles.loadingBodyText,
+                            { color: theme.textMuted },
+                          ]}
+                        >
+                          Loading full message...
+                        </Text>
+                      </View>
+                    ) : (
+                      <EmailBodyView
+                        bodyText={msg.bodyText}
+                        bodyHtml={msg.bodyHtml}
+                        blockRemoteImages={settings.blockRemoteImages}
+                      />
+                    )}
 
                     {msg.attachments.length > 0 && (
                       <View style={styles.attRow}>
@@ -918,6 +956,16 @@ const styles = StyleSheet.create({
   msgBodyWrap: {
     marginTop: 12,
     gap: 12,
+  },
+  loadingBodyWrap: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    paddingVertical: 14,
+  },
+  loadingBodyText: {
+    fontSize: 13,
+    fontWeight: '600',
   },
   attRow: {
     flexDirection: 'row',

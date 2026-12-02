@@ -13,7 +13,6 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import { MaterialIcons } from '@expo/vector-icons';
 import { useMailStore } from '@/store/mailStore';
 import { useTheme } from '@/theme/useTheme';
-import { SIMULATOR_PRESETS } from '@/services/notifications/simulatorPresets';
 import { requestNotificationPermissions } from '@/services/notifications/notificationService';
 import { NotificationMode } from '@/types/mail';
 
@@ -53,7 +52,6 @@ export default function NotificationsScreen() {
   const addVipSender = useMailStore((s) => s.addVipSender);
   const removeVipSender = useMailStore((s) => s.removeVipSender);
   const notificationLog = useMailStore((s) => s.notificationLog);
-  const simulateIncomingEmail = useMailStore((s) => s.simulateIncomingEmail);
   const submitNotificationFeedback = useMailStore(
     (s) => s.submitNotificationFeedback
   );
@@ -96,53 +94,6 @@ export default function NotificationsScreen() {
       </View>
 
       <ScrollView contentContainerStyle={styles.scrollContent}>
-        {/* Live Incoming Email Simulator */}
-        <View
-          style={[
-            styles.card,
-            { backgroundColor: theme.cueSurface, borderColor: theme.cueBorder },
-          ]}
-        >
-          <View style={styles.rowHeader}>
-            <MaterialIcons name="science" size={18} color={theme.cueAccent} />
-            <Text style={[styles.cardHeading, { color: theme.cueAccent }]}>
-              LIVE SMART NOTIFICATION SIMULATOR
-            </Text>
-          </View>
-          <Text style={[styles.desc, { color: theme.textSecondary }]}>
-            Test how CleanMail’s on-device triage handles incoming emails in real time:
-          </Text>
-          <View style={styles.simGrid}>
-            {SIMULATOR_PRESETS.map((preset) => (
-              <Pressable
-                key={preset.id}
-                onPress={() => void simulateIncomingEmail(preset.id)}
-                style={[
-                  styles.simBtn,
-                  {
-                    backgroundColor: theme.surface,
-                    borderColor:
-                      preset.expectedOutcome === 'silence'
-                        ? theme.border
-                        : theme.primary,
-                  },
-                ]}
-              >
-                <Text style={[styles.simTitle, { color: theme.textPrimary }]}>
-                  {preset.label}
-                </Text>
-                <Text style={[styles.simSub, { color: theme.textMuted }]}>
-                  {preset.expectedOutcome === 'silence'
-                    ? 'Expected: Silenced'
-                    : preset.expectedOutcome === 'notify_urgent'
-                      ? 'Expected: Urgent Alert'
-                      : 'Expected: Important Alert'}
-                </Text>
-              </Pressable>
-            ))}
-          </View>
-        </View>
-
         {/* Mode Picker */}
         <View
           style={[
