@@ -17,7 +17,7 @@ on:
         description: Release tag name (when create_release is enabled on manual dispatch)
         required: false
         type: string
-        default: v1.0.0
+        default: v1.0.1
 
 permissions:
   contents: write
@@ -67,51 +67,56 @@ jobs:
           EXPO_PUBLIC_GOOGLE_ANDROID_CLIENT_ID: ${{ secrets.EXPO_PUBLIC_GOOGLE_ANDROID_CLIENT_ID }}
           EXPO_PUBLIC_GOOGLE_IOS_CLIENT_ID: ${{ secrets.EXPO_PUBLIC_GOOGLE_IOS_CLIENT_ID }}
           EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID: ${{ secrets.EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID }}
-        run: CI=1 npx expo prebuild --platform android --clean
+        run: |
+          CI=1 npx expo prebuild --platform android --clean
+          if [ -n "$EXPO_PUBLIC_GOOGLE_ANDROID_CLIENT_ID" ]; then
+            grep -q 'android:scheme="com.googleusercontent.apps.' android/app/src/main/AndroidManifest.xml
+            echo "Verified Google OAuth custom URI scheme in AndroidManifest.xml"
+          fi
 
       - name: Configure optional release keystore signing
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
             echo "Configuring custom release keystore signing..."
             printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > android/app/release.keystore
-            {
-              echo ""
-              echo "CLEANMAIL_UPLOAD_STORE_FILE=release.keystore"
-              echo "CLEANMAIL_UPLOAD_STORE_PASSWORD=${ANDROID_KEYSTORE_PASSWORD}"
-              echo "CLEANMAIL_UPLOAD_KEY_ALIAS=${ANDROID_KEY_ALIAS}"
-              echo "CLEANMAIL_UPLOAD_KEY_PASSWORD=${ANDROID_KEY_PASSWORD}"
-            } >> android/gradle.properties
-            node -e '
-              const fs = require("fs");
-              const p = "android/app/build.gradle";
-              let gradle = fs.readFileSync(p, "utf8");
-              const releaseSigning = [
-                "        release {",
-                "            if (project.hasProperty(\"CLEANMAIL_UPLOAD_STORE_FILE\")) {",
-                "                storeFile file(CLEANMAIL_UPLOAD_STORE_FILE)",
-                "                storePassword CLEANMAIL_UPLOAD_STORE_PASSWORD",
-                "                keyAlias CLEANMAIL_UPLOAD_KEY_ALIAS",
-                "                keyPassword CLEANMAIL_UPLOAD_KEY_PASSWORD",
-                "            }",
-                "        }",
-              ].join("\n");
-              gradle = gradle.replace(
-                /signingConfigs\s*\{[\s\S]*?\n\s*\}/,
-                (block) => block.replace(/\n\s*\}$/, "\n" + releaseSigning + "\n    }")
-              );
-              gradle = gradle.replace(
-                /(buildTypes\s*\{[\s\S]*?release\s*\{[\s\S]*?)signingConfig\s+signingConfigs\.debug/,
-                "$1signingConfig signingConfigs.release"
-              );
-              fs.writeFileSync(p, gradle);
-            '
+            cat <<'EOF' >> android/app/build.gradle
+
+          android {
+              signingConfigs {
+                  release {
+                      storeFile file("release.keystore")
+                      storePassword System.getenv("ANDROID_KEYSTORE_PASSWORD")
+                      keyAlias System.getenv("ANDROID_KEY_ALIAS")
+                      keyPassword System.getenv("ANDROID_KEY_PASSWORD")
+                  }
+              }
+              buildTypes {
+                  release {
+                      signingConfig signingConfigs.release
+                  }
+              }
+          }
+          EOF
           else
             echo "No ANDROID_KEYSTORE_BASE64 secret set; using Expo default assembleRelease signing."
+          fi
+
+      - name: Verify release signing configuration
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          cd android
+          chmod +x gradlew
+          REPORT=$(./gradlew :app:signingReport --no-daemon)
+          echo "$REPORT"
+          if [ -f app/release.keystore ]; then
+            RELEASE_BLOCK=$(echo "$REPORT" | grep -A 10 "Variant: release")
+            echo "$RELEASE_BLOCK" | grep -q "Config: release"
+            echo "$RELEASE_BLOCK" | grep -q "SHA1:"
           fi
 
       - name: Build Android Release APK
@@ -119,6 +124,9 @@ jobs:
           EXPO_PUBLIC_GOOGLE_ANDROID_CLIENT_ID: ${{ secrets.EXPO_PUBLIC_GOOGLE_ANDROID_CLIENT_ID }}
           EXPO_PUBLIC_GOOGLE_IOS_CLIENT_ID: ${{ secrets.EXPO_PUBLIC_GOOGLE_IOS_CLIENT_ID }}
           EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID: ${{ secrets.EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           cd android
           chmod +x gradlew
@@ -141,6 +149,7 @@ jobs:
             find android/app/build/outputs -type f || true
             exit 1
           fi
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs "$APK_SRC"
           APK_OUT="release-artifacts/cleanmail-${VERSION}.apk"
           cp "$APK_SRC" "$APK_OUT"
           (cd release-artifacts && sha256sum "cleanmail-${VERSION}.apk" > SHA256SUMS.txt)
