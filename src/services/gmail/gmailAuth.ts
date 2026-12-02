@@ -37,6 +37,32 @@ export function isGoogleOAuthConfigured(): boolean {
   return Boolean(getGoogleOAuthClientId());
 }
 
+export function getReversedGoogleClientIdScheme(
+  clientId?: string
+): string | null {
+  const trimmed = clientId?.trim();
+  if (!trimmed) return null;
+  const suffix = '.apps.googleusercontent.com';
+  if (!trimmed.endsWith(suffix)) return null;
+  const prefix = trimmed.slice(0, -suffix.length);
+  return prefix ? `com.googleusercontent.apps.${prefix}` : null;
+}
+
+export function getGoogleRedirectUri(
+  clientId = getGoogleOAuthClientId()
+): string {
+  if (Platform.OS === 'android' || Platform.OS === 'ios') {
+    const reversedScheme = getReversedGoogleClientIdScheme(clientId);
+    if (reversedScheme) {
+      return `${reversedScheme}:/oauth2redirect/google`;
+    }
+    return 'com.cleanmail.app:/oauthredirect';
+  }
+  return AuthSession.makeRedirectUri({
+    path: 'oauth2redirect',
+  });
+}
+
 const TOKEN_PREFIX = 'cleanmail_oauth_';
 
 export async function saveAccountTokens(
@@ -103,40 +129,67 @@ export async function runGoogleOAuthPkce(): Promise<{
   const clientId = getGoogleOAuthClientId();
   if (!clientId) {
     throw new Error(
-      'Google OAuth Client ID is not configured. Add EXPO_PUBLIC_GOOGLE_*_CLIENT_ID in .env to link a live Gmail account.'
+      'Google OAuth Client ID is not configured in this build. Set EXPO_PUBLIC_GOOGLE_ANDROID_CLIENT_ID (or iOS/Web Client ID) in GitHub Secrets / .env and rebuild.'
     );
   }
 
-  const redirectUri = AuthSession.makeRedirectUri({
-    scheme: 'cleanmail',
-    path: 'oauth2redirect',
-  });
+  const redirectUri = getGoogleRedirectUri(clientId);
+  const isNative = Platform.OS === 'android' || Platform.OS === 'ios';
 
   const request = new AuthSession.AuthRequest({
     clientId,
     scopes: GMAIL_OAUTH_SCOPES,
     redirectUri,
-    usePKCE: true,
-    responseType: AuthSession.ResponseType.Code,
-    extraParams: {
-      access_type: 'offline',
-      prompt: 'consent',
-    },
+    usePKCE: isNative,
+    responseType: isNative
+      ? AuthSession.ResponseType.Code
+      : AuthSession.ResponseType.Token,
+    extraParams: isNative
+      ? {
+          access_type: 'offline',
+          prompt: 'consent',
+        }
+      : {
+          prompt: 'consent',
+        },
   });
 
   const result = await request.promptAsync(GOOGLE_DISCOVERY);
-  if (result.type !== 'success' || !result.params?.code) {
+  if (result.type !== 'success') {
+    const errDetail =
+      'params' in result && result.params?.error_description
+        ? `: ${result.params.error_description}`
+        : 'params' in result && result.params?.error
+          ? `: ${result.params.error}`
+          : '';
     throw new Error(
-      result.type === 'cancel'
+      result.type === 'cancel' || result.type === 'dismiss'
         ? 'Google sign-in was cancelled'
-        : 'Google sign-in did not complete'
+        : `Google sign-in failed${errDetail}`
     );
+  }
+
+  if (!isNative) {
+    const accessToken = result.params?.access_token;
+    if (!accessToken) {
+      throw new Error('Google sign-in did not return an access token');
+    }
+    const expiresInRaw = result.params?.expires_in;
+    return {
+      accessToken,
+      expiresIn: expiresInRaw ? Number(expiresInRaw) : undefined,
+    };
+  }
+
+  const code = result.params?.code;
+  if (!code) {
+    throw new Error('Google sign-in did not return an authorization code');
   }
 
   const tokenRes = await AuthSession.exchangeCodeAsync(
     {
       clientId,
-      code: result.params.code,
+      code,
       redirectUri,
       extraParams: request.codeVerifier
         ? { code_verifier: request.codeVerifier }

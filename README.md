@@ -36,9 +36,13 @@ npm test            # Vitest unit & integration suite
 By default, CleanMail launches in offline **Demo Mode** with realistic multi-account sample data persisted locally (`expo-sqlite` on iOS/Android, `localStorage` on Web).
 
 To link a real Google/Gmail account via the Gmail REST API v1:
-1. Copy `.env.example` to `.env`.
-2. Create OAuth 2.0 Client IDs in Google Cloud Console (enable Gmail API) and fill in `EXPO_PUBLIC_GOOGLE_IOS_CLIENT_ID`, `EXPO_PUBLIC_GOOGLE_ANDROID_CLIENT_ID`, and/or `EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID`.
-3. Open **Settings & On-Device AI → Link Gmail Account (OAuth)**.
+1. Open [Google Cloud Console → APIs & Services → Library](https://console.cloud.google.com/apis/library/gmail.googleapis.com) and enable the **Gmail API**.
+2. Configure the **OAuth consent screen** (`External`, Testing mode, add your Gmail address(es) under **Test users**, and include scopes `gmail.modify` and `gmail.settings.basic`).
+3. Under **Credentials → Create Credentials → OAuth client ID**:
+   - **Android**: choose **Android**, set Package name to `com.cleanmail.app`, enter the **SHA-1** certificate fingerprint of your signing keystore, and under **Advanced settings** check **"Enable custom URI scheme"**.
+   - **iOS / Web** (optional): create matching iOS (`com.cleanmail.app`) and Web clients.
+4. Set `EXPO_PUBLIC_GOOGLE_ANDROID_CLIENT_ID` (and optionally `EXPO_PUBLIC_GOOGLE_IOS_CLIENT_ID` / `EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID`) either in `.env` for local builds or as **GitHub Actions Repository Secrets** so release APKs bake in the reversed client ID URI scheme (`com.googleusercontent.apps.<id>:/oauth2redirect/google`) at build time.
+5. Open **Settings & On-Device AI → Link Gmail Account (OAuth)** inside the app.
 
 ## On-Device AI Native Dev Builds
 

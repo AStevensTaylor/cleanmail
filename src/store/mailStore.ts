@@ -340,6 +340,41 @@ async function getValidAccessToken(account: Account): Promise<string | null> {
   return token ?? null;
 }
 
+function runOAuthSync(
+  accountId: string,
+  get: () => MailStoreState,
+  set: (partial: Partial<MailStoreState>) => void,
+  fn: (token: string, account: Account) => Promise<void>
+): void {
+  const account = get().accounts.find((a) => a.id === accountId);
+  if (!account || account.mode !== 'oauth') return;
+  void (async () => {
+    try {
+      const token = await getValidAccessToken(account);
+      if (!token) return;
+      await fn(token, account);
+    } catch (err) {
+      set({
+        syncError:
+          err instanceof Error ? err.message : 'Gmail background sync failed',
+      });
+    }
+  })();
+}
+
+function syncThreadsModifyRemote(
+  threadAccountPairs: Array<{ threadId: string; accountId: string }>,
+  get: () => MailStoreState,
+  set: (partial: Partial<MailStoreState>) => void,
+  fn: (token: string, threadId: string) => Promise<void>
+): void {
+  for (const { threadId, accountId } of threadAccountPairs) {
+    runOAuthSync(accountId, get, set, async (token) => {
+      await fn(token, threadId);
+    });
+  }
+}
+
 export const useMailStore = create<MailStoreState>((set, get) => ({
   hydrated: false,
   accounts: [],
@@ -531,10 +566,21 @@ export const useMailStore = create<MailStoreState>((set, get) => ({
     );
     set({ ...patch, affinities: nextAffinities });
     persistState(get());
+    syncThreadsModifyRemote(
+      threadIds
+        .map((tid) => ({ threadId: tid, accountId: state.threads[tid]?.accountId ?? '' }))
+        .filter((x) => x.accountId),
+      get,
+      set,
+      (token, tid) => gmailApi.modifyThread(token, tid, [], ['INBOX'])
+    );
   },
 
   trashThreads(threadIds) {
     const state = get();
+    const pairs = threadIds
+      .map((tid) => ({ threadId: tid, accountId: state.threads[tid]?.accountId ?? '' }))
+      .filter((x) => x.accountId);
     const patch = mutateThreads(
       state,
       threadIds,
@@ -565,10 +611,16 @@ export const useMailStore = create<MailStoreState>((set, get) => ({
     );
     set(patch);
     persistState(get());
+    syncThreadsModifyRemote(pairs, get, set, (token, tid) =>
+      gmailApi.trashThread(token, tid)
+    );
   },
 
   untrashThreads(threadIds) {
     const state = get();
+    const pairs = threadIds
+      .map((tid) => ({ threadId: tid, accountId: state.threads[tid]?.accountId ?? '' }))
+      .filter((x) => x.accountId);
     const patch = mutateThreads(state, threadIds, 'Restored from Trash', (thread, msgs) => {
       const nextMsgs = msgs.map((m) => {
         const setL = new Set(m.labelIds);
@@ -583,10 +635,16 @@ export const useMailStore = create<MailStoreState>((set, get) => ({
     });
     set(patch);
     persistState(get());
+    syncThreadsModifyRemote(pairs, get, set, (token, tid) =>
+      gmailApi.untrashThread(token, tid)
+    );
   },
 
   deleteThreadsForever(threadIds) {
     const state = get();
+    const pairs = threadIds
+      .map((tid) => ({ threadId: tid, accountId: state.threads[tid]?.accountId ?? '' }))
+      .filter((x) => x.accountId);
     const nextThreads = { ...state.threads };
     const nextMessages = { ...state.messages };
     for (const tid of threadIds) {
@@ -603,10 +661,16 @@ export const useMailStore = create<MailStoreState>((set, get) => ({
       selectedThreadIds: [],
     });
     persistState(get());
+    syncThreadsModifyRemote(pairs, get, set, (token, tid) =>
+      gmailApi.deleteThread(token, tid)
+    );
   },
 
   setThreadsRead(threadIds, isUnread) {
     const state = get();
+    const pairs = threadIds
+      .map((tid) => ({ threadId: tid, accountId: state.threads[tid]?.accountId ?? '' }))
+      .filter((x) => x.accountId);
     const nextAffinities = { ...state.affinities };
     const patch = mutateThreads(state, threadIds, null, (thread, msgs) => {
       if (!isUnread && msgs.length > 0) {
@@ -635,6 +699,14 @@ export const useMailStore = create<MailStoreState>((set, get) => ({
     });
     set({ ...patch, affinities: nextAffinities });
     persistState(get());
+    syncThreadsModifyRemote(pairs, get, set, (token, tid) =>
+      gmailApi.modifyThread(
+        token,
+        tid,
+        isUnread ? ['UNREAD'] : [],
+        isUnread ? [] : ['UNREAD']
+      )
+    );
   },
 
   toggleStar(threadId) {
@@ -670,6 +742,14 @@ export const useMailStore = create<MailStoreState>((set, get) => ({
     });
     set({ ...patch, affinities: nextAffinities });
     persistState(get());
+    runOAuthSync(thread.accountId, get, set, (token) =>
+      gmailApi.modifyThread(
+        token,
+        threadId,
+        nextStar ? ['STARRED'] : [],
+        nextStar ? [] : ['STARRED']
+      )
+    );
   },
 
   toggleImportant(threadId) {
@@ -694,6 +774,14 @@ export const useMailStore = create<MailStoreState>((set, get) => ({
     });
     set(patch);
     persistState(get());
+    runOAuthSync(thread.accountId, get, set, (token) =>
+      gmailApi.modifyThread(
+        token,
+        threadId,
+        nextImp ? ['IMPORTANT'] : [],
+        nextImp ? [] : ['IMPORTANT']
+      )
+    );
   },
 
   toggleMute(threadId) {
@@ -722,6 +810,9 @@ export const useMailStore = create<MailStoreState>((set, get) => ({
 
   reportSpam(threadIds) {
     const state = get();
+    const pairs = threadIds
+      .map((tid) => ({ threadId: tid, accountId: state.threads[tid]?.accountId ?? '' }))
+      .filter((x) => x.accountId);
     const patch = mutateThreads(
       state,
       threadIds,
@@ -750,10 +841,16 @@ export const useMailStore = create<MailStoreState>((set, get) => ({
     );
     set(patch);
     persistState(get());
+    syncThreadsModifyRemote(pairs, get, set, (token, tid) =>
+      gmailApi.modifyThread(token, tid, ['SPAM'], ['INBOX'])
+    );
   },
 
   reportNotSpam(threadIds) {
     const state = get();
+    const pairs = threadIds
+      .map((tid) => ({ threadId: tid, accountId: state.threads[tid]?.accountId ?? '' }))
+      .filter((x) => x.accountId);
     const patch = mutateThreads(
       state,
       threadIds,
@@ -773,6 +870,9 @@ export const useMailStore = create<MailStoreState>((set, get) => ({
     );
     set(patch);
     persistState(get());
+    syncThreadsModifyRemote(pairs, get, set, (token, tid) =>
+      gmailApi.modifyThread(token, tid, ['INBOX'], ['SPAM'])
+    );
   },
 
   snoozeThreads(threadIds, snoozedUntil) {
@@ -832,6 +932,7 @@ export const useMailStore = create<MailStoreState>((set, get) => ({
 
   setThreadLabels(threadId, addLabelIds, removeLabelIds) {
     const state = get();
+    const targetThread = state.threads[threadId];
     const categoryIds = [
       'CATEGORY_PERSONAL',
       'CATEGORY_SOCIAL',
@@ -861,6 +962,11 @@ export const useMailStore = create<MailStoreState>((set, get) => ({
     });
     set(patch);
     persistState(get());
+    if (targetThread) {
+      runOAuthSync(targetThread.accountId, get, set, (token) =>
+        gmailApi.modifyThread(token, threadId, addLabelIds, removeLabelIds)
+      );
+    }
   },
 
   moveThreadsToLabel(threadIds, targetLabelId) {
@@ -945,6 +1051,39 @@ export const useMailStore = create<MailStoreState>((set, get) => ({
     };
     set((s) => ({ labels: [...s.labels, newLabel] }));
     persistState(get());
+
+    runOAuthSync(input.accountId, get, set, async (token, account) => {
+      const remoteLabel = await gmailApi.createLabel(token, account.id, {
+        name: newLabel.name,
+        labelListVisibility: newLabel.labelListVisibility,
+      });
+      const current = get();
+      const replaceId = (ids: string[]) =>
+        ids.map((id) => (id === newLabel.id ? remoteLabel.id : id));
+      const nextThreads: Record<string, EmailThread> = {};
+      for (const [tid, thr] of Object.entries(current.threads)) {
+        nextThreads[tid] = thr.labelIds.includes(newLabel.id)
+          ? { ...thr, labelIds: replaceId(thr.labelIds) }
+          : thr;
+      }
+      const nextMessages: Record<string, EmailMessage> = {};
+      for (const [mid, msg] of Object.entries(current.messages)) {
+        nextMessages[mid] = msg.labelIds.includes(newLabel.id)
+          ? { ...msg, labelIds: replaceId(msg.labelIds) }
+          : msg;
+      }
+      set({
+        labels: current.labels.map((l) =>
+          l.id === newLabel.id ? { ...l, id: remoteLabel.id } : l
+        ),
+        threads: nextThreads,
+        messages: nextMessages,
+        activeView:
+          current.activeView === newLabel.id ? remoteLabel.id : current.activeView,
+      });
+      persistState(get());
+    });
+
     return newLabel;
   },
 
@@ -959,6 +1098,7 @@ export const useMailStore = create<MailStoreState>((set, get) => ({
 
   deleteLabel(labelId) {
     const state = get();
+    const targetLabel = state.labels.find((l) => l.id === labelId);
     const nextThreads: Record<string, EmailThread> = {};
     for (const [tid, thr] of Object.entries(state.threads)) {
       nextThreads[tid] = thr.labelIds.includes(labelId)
@@ -978,6 +1118,11 @@ export const useMailStore = create<MailStoreState>((set, get) => ({
       activeView: state.activeView === labelId ? 'PRIMARY' : state.activeView,
     });
     persistState(get());
+    if (targetLabel) {
+      runOAuthSync(targetLabel.accountId, get, set, (token) =>
+        gmailApi.deleteLabel(token, labelId)
+      );
+    }
   },
 
   toggleExpandedLabelPath(path) {
@@ -1025,6 +1170,20 @@ export const useMailStore = create<MailStoreState>((set, get) => ({
       messages: nextMessages,
     });
     persistState(get());
+
+    runOAuthSync(input.accountId, get, set, async (token, account) => {
+      const remoteFilter = await gmailApi.createFilter(token, account.id, {
+        criteria: newFilter.criteria,
+        action: newFilter.action,
+      });
+      set({
+        filters: get().filters.map((f) =>
+          f.id === newFilter.id ? { ...f, id: remoteFilter.id } : f
+        ),
+      });
+      persistState(get());
+    });
+
     return { filter: newFilter, affectedThreadsCount };
   },
 
@@ -1038,10 +1197,16 @@ export const useMailStore = create<MailStoreState>((set, get) => ({
   },
 
   deleteFilter(filterId) {
+    const targetFilter = get().filters.find((f) => f.id === filterId);
     set((s) => ({
       filters: s.filters.filter((f) => f.id !== filterId),
     }));
     persistState(get());
+    if (targetFilter) {
+      runOAuthSync(targetFilter.accountId, get, set, (token) =>
+        gmailApi.deleteFilter(token, filterId)
+      );
+    }
   },
 
   blockSender(email) {
