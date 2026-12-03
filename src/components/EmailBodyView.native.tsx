@@ -3,6 +3,10 @@ import { Linking, Pressable, StyleSheet, Text, View } from 'react-native';
 import { WebView } from 'react-native-webview';
 import { MaterialIcons } from '@expo/vector-icons';
 import { useTheme } from '@/theme/useTheme';
+import {
+  buildEmailWebViewDocument,
+  buildEmailWebViewInjectedScript,
+} from '@/services/email/emailThemeStyler';
 
 export interface EmailBodyViewProps {
   bodyText: string;
@@ -37,6 +41,7 @@ export function EmailBodyView({
   const theme = useTheme();
   const [showQuoted, setShowQuoted] = React.useState(false);
   const [allowImagesForMsg, setAllowImagesForMsg] = React.useState(false);
+  const [adaptDarkTheme, setAdaptDarkTheme] = React.useState(true);
   const [webHeight, setWebHeight] = React.useState(180);
 
   const hasRemoteImages = Boolean(
@@ -45,34 +50,80 @@ export function EmailBodyView({
   const shouldBlockImages = blockRemoteImages && !allowImagesForMsg;
 
   if (bodyHtml && bodyHtml.trim().length > 0) {
-    const cspMeta = shouldBlockImages
-      ? `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:;">`
-      : '';
-    const wrappedHtml = `<!DOCTYPE html><html><head><meta name="viewport" content="width=device-width,initial-scale=1">${cspMeta}<style>body{font-family:-apple-system,Roboto,sans-serif;font-size:15px;line-height:1.5;color:${theme.textPrimary};background:${theme.surface};margin:0;padding:4px 0;word-break:break-word;}a{color:${theme.primary};}img{max-width:100%;height:auto;}</style></head><body>${bodyHtml}<script>setTimeout(function(){window.ReactNativeWebView&&window.ReactNativeWebView.postMessage(String(document.body.scrollHeight));},60);</script></body></html>`;
+    const wrappedHtml = buildEmailWebViewDocument({
+      bodyHtml,
+      theme,
+      blockRemoteImages: shouldBlockImages,
+      adaptToTheme: adaptDarkTheme,
+    });
+    const injectedScript = buildEmailWebViewInjectedScript(theme, adaptDarkTheme);
+    const frameBg = theme.isDark && adaptDarkTheme ? theme.surface : '#FFFFFF';
+    const webViewKey = `${theme.isDark ? 'd' : 'l'}_${adaptDarkTheme ? 'a' : 'o'}_${shouldBlockImages ? 'b' : 'i'}`;
 
     return (
       <View style={styles.wrap}>
-        {hasRemoteImages && shouldBlockImages && (
-          <Pressable
-            onPress={() => setAllowImagesForMsg(true)}
-            style={[
-              styles.imageBanner,
-              { backgroundColor: theme.surfaceVariant, borderColor: theme.border },
-            ]}
-          >
-            <MaterialIcons name="image-not-supported" size={16} color={theme.textSecondary} />
-            <Text style={[styles.imageBannerText, { color: theme.primary }]}>
-              Remote images hidden for privacy · Tap to load
-            </Text>
-          </Pressable>
+        {((hasRemoteImages && shouldBlockImages) || theme.isDark) && (
+          <View style={styles.controlsRow}>
+            {hasRemoteImages && shouldBlockImages && (
+              <Pressable
+                onPress={() => setAllowImagesForMsg(true)}
+                style={[
+                  styles.imageBanner,
+                  { backgroundColor: theme.surfaceVariant, borderColor: theme.border },
+                ]}
+              >
+                <MaterialIcons name="image-not-supported" size={15} color={theme.textSecondary} />
+                <Text style={[styles.imageBannerText, { color: theme.primary }]}>
+                  Remote images hidden · Tap to load
+                </Text>
+              </Pressable>
+            )}
+            {theme.isDark && (
+              <Pressable
+                onPress={() => setAdaptDarkTheme((v) => !v)}
+                style={[
+                  styles.imageBanner,
+                  { backgroundColor: theme.surfaceVariant, borderColor: theme.border },
+                ]}
+              >
+                <MaterialIcons
+                  name={adaptDarkTheme ? 'light-mode' : 'dark-mode'}
+                  size={15}
+                  color={theme.textSecondary}
+                />
+                <Text style={[styles.imageBannerText, { color: theme.textSecondary }]}>
+                  {adaptDarkTheme ? 'Original colors' : 'Match dark theme'}
+                </Text>
+              </Pressable>
+            )}
+          </View>
         )}
         <WebView
+          key={webViewKey}
           originWhitelist={['*']}
           source={{ html: wrappedHtml }}
-          style={{ height: Math.max(80, webHeight), backgroundColor: 'transparent' }}
+          injectedJavaScript={injectedScript}
+          javaScriptEnabled
+          forceDarkOn={false}
+          style={{
+            height: Math.max(80, webHeight),
+            backgroundColor: frameBg,
+            borderRadius: theme.isDark && !adaptDarkTheme ? 10 : 0,
+          }}
           scrollEnabled={false}
           onMessage={(e) => {
-            const h = Number(e.nativeEvent.data);
+            const raw = e.nativeEvent.data;
+            let h = Number(raw);
+            if (Number.isNaN(h)) {
+              try {
+                const parsed = JSON.parse(raw) as { type?: string; height?: number };
+                if (parsed?.type === 'height' && typeof parsed.height === 'number') {
+                  h = parsed.height;
+                }
+              } catch {
+                return;
+              }
+            }
             if (!Number.isNaN(h) && h > 40) setWebHeight(h + 12);
           }}
           onShouldStartLoadWithRequest={(req) => {
@@ -155,12 +206,17 @@ const styles = StyleSheet.create({
     borderLeftWidth: 2,
     paddingLeft: 10,
   },
+  controlsRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 8,
+  },
   imageBanner: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 8,
+    gap: 6,
     paddingHorizontal: 10,
-    paddingVertical: 8,
+    paddingVertical: 6,
     borderRadius: 8,
     borderWidth: 1,
   },

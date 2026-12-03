@@ -125,6 +125,8 @@ export interface MagicCueEntity {
   amount?: string;
   statusBadge?: string;
   isUrgent?: boolean;
+  actionUrl?: string;
+  actionLabel?: string;
   keywords: string[];
   metadata: Record<string, string>;
 }

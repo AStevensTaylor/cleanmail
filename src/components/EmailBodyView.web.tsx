@@ -1,7 +1,8 @@
 import React from 'react';
-import { Pressable, StyleSheet, Text, View } from 'react-native';
+import { Platform, Pressable, StyleSheet, Text, View } from 'react-native';
 import { MaterialIcons } from '@expo/vector-icons';
 import { useTheme } from '@/theme/useTheme';
+import { buildEmailWebViewDocument } from '@/services/email/emailThemeStyler';
 
 export interface EmailBodyViewProps {
   bodyText: string;
@@ -51,6 +52,85 @@ export function EmailBodyView({
 }: EmailBodyViewProps) {
   const theme = useTheme();
   const [showQuoted, setShowQuoted] = React.useState(false);
+  const [allowImagesForMsg, setAllowImagesForMsg] = React.useState(false);
+  const [adaptDarkTheme, setAdaptDarkTheme] = React.useState(true);
+
+  const hasRemoteImages = Boolean(
+    bodyHtml && /<img[^>]+src=["']https?:/i.test(bodyHtml)
+  );
+  const shouldBlockImages = blockRemoteImages && !allowImagesForMsg;
+
+  if (
+    Platform.OS === 'web' &&
+    typeof document !== 'undefined' &&
+    bodyHtml &&
+    bodyHtml.trim().length > 0
+  ) {
+    const wrappedHtml = buildEmailWebViewDocument({
+      bodyHtml,
+      theme,
+      blockRemoteImages: shouldBlockImages,
+      adaptToTheme: adaptDarkTheme,
+    });
+    const frameBg = theme.isDark && adaptDarkTheme ? theme.surface : '#FFFFFF';
+
+    return (
+      <View style={styles.wrap}>
+        {((hasRemoteImages && shouldBlockImages) || theme.isDark) && (
+          <View style={styles.controlsRow}>
+            {hasRemoteImages && shouldBlockImages && (
+              <Pressable
+                onPress={() => setAllowImagesForMsg(true)}
+                style={[
+                  styles.imageBanner,
+                  { backgroundColor: theme.surfaceVariant, borderColor: theme.border },
+                ]}
+              >
+                <MaterialIcons
+                  name="image-not-supported"
+                  size={15}
+                  color={theme.textSecondary}
+                />
+                <Text style={[styles.imageBannerText, { color: theme.primary }]}>
+                  Remote images hidden · Tap to load
+                </Text>
+              </Pressable>
+            )}
+            {theme.isDark && (
+              <Pressable
+                onPress={() => setAdaptDarkTheme((v) => !v)}
+                style={[
+                  styles.imageBanner,
+                  { backgroundColor: theme.surfaceVariant, borderColor: theme.border },
+                ]}
+              >
+                <MaterialIcons
+                  name={adaptDarkTheme ? 'light-mode' : 'dark-mode'}
+                  size={15}
+                  color={theme.textSecondary}
+                />
+                <Text style={[styles.imageBannerText, { color: theme.textSecondary }]}>
+                  {adaptDarkTheme ? 'Original colors' : 'Match dark theme'}
+                </Text>
+              </Pressable>
+            )}
+          </View>
+        )}
+        {React.createElement('iframe', {
+          srcDoc: wrappedHtml,
+          sandbox: 'allow-popups allow-popups-to-escape-sandbox',
+          title: 'Email content',
+          style: {
+            width: '100%',
+            minHeight: 280,
+            border: 'none',
+            borderRadius: theme.isDark && !adaptDarkTheme ? 10 : 0,
+            backgroundColor: frameBg,
+          },
+        })}
+      </View>
+    );
+  }
 
   const effectiveText =
     bodyText.trim().length > 0
@@ -59,9 +139,6 @@ export function EmailBodyView({
         ? stripHtmlForWebFallback(bodyHtml)
         : '';
 
-  const hasRemoteImages = Boolean(
-    bodyHtml && /<img[^>]+src=["']https?:/i.test(bodyHtml)
-  );
   const { main, quoted } = splitQuotedBody(effectiveText);
 
   return (
@@ -145,10 +222,15 @@ const styles = StyleSheet.create({
     borderLeftWidth: 2,
     paddingLeft: 10,
   },
+  controlsRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 8,
+  },
   imageBanner: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 8,
+    gap: 6,
     paddingHorizontal: 10,
     paddingVertical: 6,
     borderRadius: 8,

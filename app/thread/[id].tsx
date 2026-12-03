@@ -460,6 +460,7 @@ export default function ThreadDetailScreen() {
           <MagicCueCard
             extractedCues={threadCues}
             crossEmailSuggestions={[]}
+            messagesById={messagesMap}
             onInsertReplyText={(text) => openReply('reply', text)}
             onOpenSourceThread={(sourceId) =>
               router.push(`/thread/${sourceId}`)

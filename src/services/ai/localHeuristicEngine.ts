@@ -218,6 +218,253 @@ function makeCueId(
   return `cue_${type}_${messageId}_${qualifier.replace(/[^a-zA-Z0-9]/g, '').slice(0, 16)}`;
 }
 
+const DISALLOWED_ACTION_URL_RE =
+  /unsubscribe|opt-?out|manage[-_]?preferences|privacy[-_]?policy|^(?:mailto|javascript|data):/i;
+const TRACKING_ANCHOR_RE =
+  /\b(track|tracking|parcel|package|shipment|delivery|where\s+is\s+my|view\s+order|order\s+status)\b/i;
+const TRACKING_URL_RE =
+  /track|tracking|parcel|ship-?track|fedextrack|TrackConfirm|aftership|17track|royalmail\.com|dpd\.|evri\.com|ups\.com|dhl\.|usps\.com|parcelforce|yodel|shop\.app/i;
+
+function sanitizeActionUrl(raw: string): string | undefined {
+  if (!raw) return undefined;
+  const decoded = raw
+    .trim()
+    .replace(/&amp;|&#0*38;|&#x0*26;/gi, '&')
+    .replace(/^[<'"]+|[>'".,);]+$/g, '');
+  if (!/^https?:\/\//i.test(decoded)) return undefined;
+  if (DISALLOWED_ACTION_URL_RE.test(decoded)) return undefined;
+  return decoded;
+}
+
+function stripBasicHtml(raw: string): string {
+  return raw
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&#x27;/gi, "'")
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function extractHtmlLinks(
+  html?: string
+): Array<{ url: string; text: string }> {
+  if (!html) return [];
+  const links: Array<{ url: string; text: string }> = [];
+  const anchorRe =
+    /<a\b[^>]*\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))[^>]*>([\s\S]*?)<\/a>/gi;
+  let match: RegExpExecArray | null;
+  while ((match = anchorRe.exec(html)) !== null) {
+    const rawHref = match[1] ?? match[2] ?? match[3] ?? '';
+    const url = sanitizeActionUrl(rawHref);
+    if (!url) continue;
+    links.push({ url, text: stripBasicHtml(match[4] ?? '') });
+  }
+  return links;
+}
+
+function extractTextUrls(text: string): string[] {
+  const urls: string[] = [];
+  const matches = text.match(/https?:\/\/[^\s<>"'`]+/gi) ?? [];
+  for (const raw of matches) {
+    const url = sanitizeActionUrl(raw);
+    if (url) urls.push(url);
+  }
+  return urls;
+}
+
+/** Builds an official carrier tracking URL when a carrier name and tracking code are known. */
+export function buildCarrierTrackingUrl(
+  carrier: string,
+  trackingNumber?: string
+): string | undefined {
+  const cleanNum = trackingNumber?.trim();
+  if (!cleanNum) return undefined;
+  const enc = encodeURIComponent(cleanNum);
+  const c = carrier.trim().toLowerCase();
+
+  if (c.includes('royal mail')) {
+    return `https://www.royalmail.com/track-your-item#/tracking-results/${enc}`;
+  }
+  if (c.includes('fedex')) {
+    return `https://www.fedex.com/fedextrack/?trknbr=${enc}`;
+  }
+  if (c === 'ups') {
+    return `https://www.ups.com/track?tracknum=${enc}`;
+  }
+  if (c.includes('usps')) {
+    return `https://tools.usps.com/go/TrackConfirmAction?tLabels=${enc}`;
+  }
+  if (c.includes('dhl')) {
+    return `https://www.dhl.com/global-en/home/tracking.html?tracking-id=${enc}`;
+  }
+  if (c.includes('dpd')) {
+    return `https://track.dpd.co.uk/search?reference=${enc}`;
+  }
+  if (c.includes('evri') || c.includes('hermes')) {
+    return `https://www.evri.com/track-a-parcel/${enc}`;
+  }
+  if (c.includes('parcelforce')) {
+    return `https://www.parcelforce.com/track-trace?trackNumber=${enc}`;
+  }
+  if (c.includes('yodel')) {
+    return `https://www.yodel.co.uk/tracking/${enc}`;
+  }
+  if (c === 'tnt') {
+    return `https://www.tnt.com/express/en_gb/site/tracking.html?searchType=con&cons=${enc}`;
+  }
+  if (c.includes('canada post')) {
+    return `https://www.canadapost-postescanada.ca/track-reperage/en#/search?searchFor=${enc}`;
+  }
+  if (c.includes('australia post')) {
+    return `https://auspost.com.au/mypost/track/#/details/${enc}`;
+  }
+  return undefined;
+}
+
+/** Extracts the best package tracking link from HTML anchors, text URLs, or carrier templates. */
+export function extractTrackingUrlFromMessage(
+  message: EmailMessage,
+  carrier: string,
+  trackingNumber?: string
+): string | undefined {
+  const htmlLinks = extractHtmlLinks(message.bodyHtml);
+  const lowerCarrier = carrier.trim().toLowerCase();
+  const lowerTrack = trackingNumber?.trim().toLowerCase();
+
+  let bestUrl: string | undefined;
+  let bestScore = 0;
+
+  for (const link of htmlLinks) {
+    let score = 0;
+    if (lowerTrack && link.url.toLowerCase().includes(lowerTrack)) score += 5;
+    if (TRACKING_ANCHOR_RE.test(link.text)) score += 4;
+    if (TRACKING_URL_RE.test(link.url)) score += 3;
+    if (lowerCarrier && link.text.toLowerCase().includes(lowerCarrier)) {
+      score += 1;
+    }
+    if (score > bestScore && score >= 3) {
+      bestScore = score;
+      bestUrl = link.url;
+    }
+  }
+  if (bestUrl) return bestUrl;
+
+  const textUrls = extractTextUrls(message.bodyText);
+  for (const url of textUrls) {
+    let score = 0;
+    if (lowerTrack && url.toLowerCase().includes(lowerTrack)) score += 5;
+    if (TRACKING_URL_RE.test(url)) score += 3;
+    if (score > bestScore && score >= 3) {
+      bestScore = score;
+      bestUrl = url;
+    }
+  }
+  if (bestUrl) return bestUrl;
+
+  return buildCarrierTrackingUrl(carrier, trackingNumber);
+}
+
+function extractActionLinkFromMessage(
+  message: EmailMessage,
+  anchorPattern: RegExp,
+  urlPattern: RegExp
+): string | undefined {
+  const htmlLinks = extractHtmlLinks(message.bodyHtml);
+  let bestUrl: string | undefined;
+  let bestScore = 0;
+
+  for (const link of htmlLinks) {
+    let score = 0;
+    if (anchorPattern.test(link.text)) score += 4;
+    if (urlPattern.test(link.url)) score += 2;
+    if (score > bestScore && score >= 3) {
+      bestScore = score;
+      bestUrl = link.url;
+    }
+  }
+  if (bestUrl) return bestUrl;
+
+  for (const url of extractTextUrls(message.bodyText)) {
+    if (urlPattern.test(url)) return url;
+  }
+  return undefined;
+}
+
+function defaultActionLabelForType(type: MagicCueType): string {
+  switch (type) {
+    case 'package':
+      return 'Track package';
+    case 'flight':
+      return 'Manage flight';
+    case 'hotel':
+      return 'View booking';
+    case 'bill':
+      return 'View invoice';
+    case 'event':
+      return 'Join meeting';
+    default:
+      return 'Open link';
+  }
+}
+
+/**
+ * Resolves a clickable external action URL for a Magic Cue entity,
+ * supporting both newly extracted cues and previously cached cues lacking `actionUrl`.
+ */
+export function resolveMagicCueAction(
+  cue: MagicCueEntity,
+  sourceMessage?: EmailMessage
+): { url: string; label: string } | null {
+  const defaultLabel = defaultActionLabelForType(cue.type);
+  if (cue.actionUrl) {
+    const safe = sanitizeActionUrl(cue.actionUrl);
+    if (safe) {
+      return { url: safe, label: cue.actionLabel || defaultLabel };
+    }
+  }
+
+  if (cue.type === 'package') {
+    const carrier = cue.metadata.carrier || '';
+    const tracking = cue.confirmationCode || cue.metadata.tracking || undefined;
+    const resolved = sourceMessage
+      ? extractTrackingUrlFromMessage(sourceMessage, carrier, tracking)
+      : buildCarrierTrackingUrl(carrier, tracking);
+    if (resolved) {
+      return { url: resolved, label: 'Track package' };
+    }
+  } else if (cue.type === 'flight' && sourceMessage) {
+    const resolved = extractActionLinkFromMessage(
+      sourceMessage,
+      /\b(check-?in|manage(?:\s+your)?\s+booking|view\s+booking|boarding|itinerary)\b/i,
+      /check-?in|manage|booking|itinerary|boarding/i
+    );
+    if (resolved) return { url: resolved, label: 'Manage flight' };
+  } else if (cue.type === 'hotel' && sourceMessage) {
+    const resolved = extractActionLinkFromMessage(
+      sourceMessage,
+      /\b(view\s+reservation|manage(?:\s+your)?\s+booking|hotel\s+details|view\s+booking)\b/i,
+      /reservation|booking|itinerary/i
+    );
+    if (resolved) return { url: resolved, label: 'View booking' };
+  } else if (cue.type === 'bill' && sourceMessage) {
+    const resolved = extractActionLinkFromMessage(
+      sourceMessage,
+      /\b(pay\s+(?:now|bill|invoice)|view\s+(?:invoice|bill|statement))\b/i,
+      /invoice|billing|statement|payment|pay/i
+    );
+    if (resolved) return { url: resolved, label: 'View invoice' };
+  } else if (cue.type === 'event' && cue.metadata.link) {
+    const safe = sanitizeActionUrl(cue.metadata.link);
+    if (safe) return { url: safe, label: 'Join meeting' };
+  }
+
+  return null;
+}
+
 const AIRLINE_MAP: Record<string, string> = {
   BA: 'British Airways',
   UA: 'United Airlines',
@@ -285,6 +532,11 @@ export function extractMagicCuesLocally(message: EmailMessage): MagicCueEntity[]
       arrivalMatch ? `Arrives ${arrivalMatch[1]}` : '',
       code ? `Ref ${code}` : '',
     ].filter(Boolean);
+    const flightActionUrl = extractActionLinkFromMessage(
+      message,
+      /\b(check-?in|manage(?:\s+your)?\s+booking|view\s+booking|boarding|itinerary)\b/i,
+      /check-?in|manage|booking|itinerary|boarding/i
+    );
 
     cues.push({
       id: makeCueId('flight', message.id, flightNum),
@@ -301,6 +553,8 @@ export function extractMagicCuesLocally(message: EmailMessage): MagicCueEntity[]
       location: routeMatch ? routeMatch[2] : undefined,
       statusBadge,
       isUrgent: Boolean(delayedMatch),
+      actionUrl: flightActionUrl,
+      actionLabel: flightActionUrl ? 'Manage flight' : undefined,
       keywords: [
         'flight',
         'fly',
@@ -366,6 +620,12 @@ export function extractMagicCuesLocally(message: EmailMessage): MagicCueEntity[]
             ? `Check-in ${checkInMatch[1]}`
             : '';
 
+      const hotelActionUrl = extractActionLinkFromMessage(
+        message,
+        /\b(view\s+reservation|manage(?:\s+your)?\s+booking|hotel\s+details|view\s+booking)\b/i,
+        /reservation|booking|itinerary/i
+      );
+
       cues.push({
         id: makeCueId('hotel', message.id, hotelName),
         type: 'hotel',
@@ -382,6 +642,8 @@ export function extractMagicCuesLocally(message: EmailMessage): MagicCueEntity[]
         copyValue: code || address || hotelName,
         location: address,
         statusBadge: 'Confirmed',
+        actionUrl: hotelActionUrl,
+        actionLabel: hotelActionUrl ? 'View booking' : undefined,
         keywords: [
           'hotel',
           'stay',
@@ -406,11 +668,14 @@ export function extractMagicCuesLocally(message: EmailMessage): MagicCueEntity[]
 
   // 3. Package / Shipment extractor
   const carrierMatch = text.match(
-    /\b(FedEx|UPS|USPS|DHL|Amazon|Royal Mail)\b/i
+    /\b(FedEx|UPS|USPS|DHL|Amazon|Royal Mail|DPD|Evri|Hermes|Parcelforce|Yodel|TNT|Canada Post|Australia Post|OnTrac|LaserShip|GLS)\b/i
   );
-  const trackingMatch = text.match(
-    /(?:tracking(?:\s*(?:number|#|id))?|package\s*#)[:\s#]*([A-Z0-9\-]{8,26})\b/i
-  );
+  const trackingMatch =
+    text.match(
+      /(?:tracking(?:\s*(?:number|#|id|ref))?|parcel\s*(?:#|id|ref)|package\s*#)[:\s#]*([A-Z0-9\-]{8,26})\b/i
+    ) ||
+    text.match(/\b([A-Z]{2}\d{9}GB)\b/) ||
+    text.match(/\b(1Z[A-Z0-9]{16})\b/i);
   if (
     carrierMatch &&
     (trackingMatch ||
@@ -427,6 +692,7 @@ export function extractMagicCuesLocally(message: EmailMessage): MagicCueEntity[]
       /(?:expected|estimated|arriving|delivery window)[:\s]+([^\n.]{4,45})/i
     );
     const status = statusMatch ? statusMatch[1] : 'In transit';
+    const trackingUrl = extractTrackingUrlFromMessage(message, carrier, tracking);
 
     cues.push({
       id: makeCueId('package', message.id, tracking || carrier),
@@ -444,6 +710,8 @@ export function extractMagicCuesLocally(message: EmailMessage): MagicCueEntity[]
       copyValue: tracking,
       statusBadge: status,
       isUrgent: /out for delivery|arriving today/i.test(status),
+      actionUrl: trackingUrl,
+      actionLabel: trackingUrl ? 'Track package' : undefined,
       keywords: [
         'package',
         'delivery',
@@ -458,6 +726,7 @@ export function extractMagicCuesLocally(message: EmailMessage): MagicCueEntity[]
         tracking: tracking ?? '',
         status,
         eta: etaMatch?.[1]?.trim() ?? '',
+        trackingUrl: trackingUrl ?? '',
       },
     });
   }
@@ -518,6 +787,11 @@ export function extractMagicCuesLocally(message: EmailMessage): MagicCueEntity[]
     if (amountMatch) {
       const amount = amountMatch[1].replace(/\s+/g, '');
       const vendor = message.from.name || message.from.email.split('@')[1] || 'Billing';
+      const billActionUrl = extractActionLinkFromMessage(
+        message,
+        /\b(pay\s+(?:now|bill|invoice)|view\s+(?:invoice|bill|statement))\b/i,
+        /invoice|billing|statement|payment|pay/i
+      );
       cues.push({
         id: makeCueId('bill', message.id, amount),
         type: 'bill',
@@ -537,6 +811,8 @@ export function extractMagicCuesLocally(message: EmailMessage): MagicCueEntity[]
         copyValue: amount,
         statusBadge: isOverdue ? 'Payment Alert' : 'Bill Due',
         isUrgent: isOverdue,
+        actionUrl: billActionUrl,
+        actionLabel: billActionUrl ? 'View invoice' : undefined,
         keywords: ['bill', 'invoice', 'payment', 'due', 'amount', vendor.toLowerCase()],
         metadata: {
           vendor,
@@ -558,8 +834,13 @@ export function extractMagicCuesLocally(message: EmailMessage): MagicCueEntity[]
       /\b((?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)[a-z]*,?\s+(?:[A-Za-z]+\s+\d{1,2}|\d{1,2}\/\d{1,2})(?:\s*(?:at|,)?\s*\d{1,2}:\d{2}\s*(?:AM|PM)?)?)/i
     );
     const locMatch = text.match(/(?:location|where|office|address)[:\s]+([^\n]{4,60})/i);
-    const meetMatch = text.match(/(https:\/\/(?:meet\.google\.com|zoom\.us)\/\S+)/i);
-    if (whenMatch || meetMatch) {
+    const meetMatch = text.match(
+      /(https:\/\/(?:meet\.google\.com|zoom\.us|teams\.microsoft\.com|[\w.-]+\.webex\.com)\/\S+)/i
+    );
+    const cleanMeetUrl = meetMatch?.[1]
+      ? sanitizeActionUrl(meetMatch[1])
+      : undefined;
+    if (whenMatch || cleanMeetUrl) {
       const titleClean = message.subject
         .replace(/^(Re|Fwd|Invitation):\s*/i, '')
         .slice(0, 56);
@@ -569,7 +850,7 @@ export function extractMagicCuesLocally(message: EmailMessage): MagicCueEntity[]
         title: titleClean || 'Upcoming Event',
         subtitle: [
           whenMatch?.[1],
-          locMatch?.[1]?.trim() || (meetMatch ? 'Video call link' : ''),
+          locMatch?.[1]?.trim() || (cleanMeetUrl ? 'Video call link' : ''),
         ]
           .filter(Boolean)
           .join(' · '),
@@ -578,9 +859,11 @@ export function extractMagicCuesLocally(message: EmailMessage): MagicCueEntity[]
         sourceSender: senderLabel,
         extractedAt: message.date,
         eventDateText: whenMatch?.[1],
-        location: locMatch?.[1]?.trim() || meetMatch?.[1],
-        copyValue: meetMatch?.[1] || locMatch?.[1]?.trim(),
+        location: locMatch?.[1]?.trim() || cleanMeetUrl,
+        copyValue: cleanMeetUrl || locMatch?.[1]?.trim(),
         statusBadge: 'Event',
+        actionUrl: cleanMeetUrl,
+        actionLabel: cleanMeetUrl ? 'Join meeting' : undefined,
         keywords: [
           'appointment',
           'meeting',
@@ -592,7 +875,7 @@ export function extractMagicCuesLocally(message: EmailMessage): MagicCueEntity[]
         metadata: {
           when: whenMatch?.[1] ?? '',
           location: locMatch?.[1]?.trim() ?? '',
-          link: meetMatch?.[1] ?? '',
+          link: cleanMeetUrl ?? '',
         },
       });
     }

@@ -1,13 +1,20 @@
 import React from 'react';
-import { Pressable, StyleSheet, Text, View } from 'react-native';
+import { Linking, Pressable, StyleSheet, Text, View } from 'react-native';
 import { MaterialIcons } from '@expo/vector-icons';
 import * as Clipboard from 'expo-clipboard';
-import { MagicCueEntity, MagicCueSuggestion, MagicCueType } from '@/types/mail';
+import {
+  EmailMessage,
+  MagicCueEntity,
+  MagicCueSuggestion,
+  MagicCueType,
+} from '@/types/mail';
 import { useTheme } from '@/theme/useTheme';
+import { resolveMagicCueAction } from '@/services/ai/localHeuristicEngine';
 
 interface MagicCueCardProps {
   extractedCues: MagicCueEntity[];
   crossEmailSuggestions: MagicCueSuggestion[];
+  messagesById?: Record<string, EmailMessage>;
   onInsertReplyText?: (text: string) => void;
   onOpenSourceThread?: (threadId: string) => void;
   onDismissCue?: (cueId: string) => void;
@@ -37,6 +44,7 @@ function getCueIcon(type: MagicCueType): keyof typeof MaterialIcons.glyphMap {
 export function MagicCueCard({
   extractedCues,
   crossEmailSuggestions,
+  messagesById,
   onInsertReplyText,
   onOpenSourceThread,
   onDismissCue,
@@ -71,7 +79,12 @@ export function MagicCueCard({
         </Text>
       </View>
 
-      {extractedCues.map((cue) => (
+      {extractedCues.map((cue) => {
+        const cueAction = resolveMagicCueAction(
+          cue,
+          messagesById?.[cue.sourceMessageId]
+        );
+        return (
         <View
           key={cue.id}
           style={[
@@ -139,37 +152,61 @@ export function MagicCueCard({
             )}
           </View>
 
-          {cue.copyValue && (
+          {(cueAction || cue.copyValue) && (
             <View style={styles.actionRow}>
-              <Pressable
-                onPress={() => handleCopy(cue.id, cue.copyValue!)}
-                style={[
-                  styles.actionBtn,
-                  { backgroundColor: theme.primaryContainer },
-                ]}
-              >
-                <MaterialIcons
-                  name={copiedId === cue.id ? 'check' : 'content-copy'}
-                  size={14}
-                  color={theme.onPrimaryContainer}
-                />
-                <Text
+              {cueAction && (
+                <Pressable
+                  onPress={() => void Linking.openURL(cueAction.url).catch(() => undefined)}
+                  style={[styles.actionBtn, { backgroundColor: theme.primary }]}
+                >
+                  <MaterialIcons
+                    name={
+                      cue.type === 'package'
+                        ? 'local-shipping'
+                        : cue.type === 'event'
+                          ? 'videocam'
+                          : 'open-in-new'
+                    }
+                    size={14}
+                    color={theme.onPrimary}
+                  />
+                  <Text style={[styles.actionBtnText, { color: theme.onPrimary }]}>
+                    {cueAction.label}
+                  </Text>
+                </Pressable>
+              )}
+              {cue.copyValue && (
+                <Pressable
+                  onPress={() => handleCopy(cue.id, cue.copyValue!)}
                   style={[
-                    styles.actionBtnText,
-                    { color: theme.onPrimaryContainer },
+                    styles.actionBtn,
+                    { backgroundColor: theme.primaryContainer },
                   ]}
                 >
-                  {copiedId === cue.id
-                    ? 'Copied!'
-                    : cue.type === 'otp'
-                      ? `Copy code ${cue.copyValue}`
-                      : `Copy ${cue.copyValue}`}
-                </Text>
-              </Pressable>
+                  <MaterialIcons
+                    name={copiedId === cue.id ? 'check' : 'content-copy'}
+                    size={14}
+                    color={theme.onPrimaryContainer}
+                  />
+                  <Text
+                    style={[
+                      styles.actionBtnText,
+                      { color: theme.onPrimaryContainer },
+                    ]}
+                  >
+                    {copiedId === cue.id
+                      ? 'Copied!'
+                      : cue.type === 'otp'
+                        ? `Copy code ${cue.copyValue}`
+                        : `Copy ${cue.copyValue}`}
+                  </Text>
+                </Pressable>
+              )}
             </View>
           )}
         </View>
-      ))}
+        );
+      })}
 
       {crossEmailSuggestions.map((sug) => (
         <View

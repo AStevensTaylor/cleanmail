@@ -15,7 +15,7 @@ on:
         description: Release tag name (when create_release is enabled on manual dispatch)
         required: false
         type: string
-        default: v1.0.5
+        default: v1.0.6
       build_archs:
         description: Comma-separated Android ABIs, e.g. arm64-v8a or arm64-v8a,x86_64
         required: false
@@ -152,8 +152,8 @@ jobs:
                   release {
                       storeFile file("release.keystore")
                       storePassword System.getenv("ANDROID_KEYSTORE_PASSWORD")
-                      keyAlias System.getenv("ANDROID_KEYSTORE_ALIAS")
-                      keyPassword System.getenv("ANDROID_KEYSTORE_PASSWORD")
+                      keyAlias System.getenv("ANDROID_KEY_ALIAS")
+                      keyPassword System.getenv("ANDROID_KEY_PASSWORD")
                   }
               }
               buildTypes {
@@ -185,6 +185,7 @@ jobs:
           if [ -f app/release.keystore ]; then
             RELEASE_BLOCK=$(echo "$REPORT" | grep -A 10 "Variant: release")
             echo "$RELEASE_BLOCK" | grep -q "Config: release"
+            ! echo "$RELEASE_BLOCK" | grep -q "Error:"
             echo "$RELEASE_BLOCK" | grep -q "SHA1:"
           fi
 

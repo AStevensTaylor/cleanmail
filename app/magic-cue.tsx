@@ -1,5 +1,6 @@
 import React from 'react';
 import {
+  Linking,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -15,6 +16,7 @@ import { useTheme } from '@/theme/useTheme';
 import {
   extractActionItemsLocally,
   makeActionItemKey,
+  resolveMagicCueAction,
 } from '@/services/ai/localHeuristicEngine';
 import { EmailMessage, MagicCueEntity, MagicCueType } from '@/types/mail';
 
@@ -231,7 +233,12 @@ export default function MagicCueHubScreen() {
                 </Text>
               </View>
 
-              {items.map((cue) => (
+              {items.map((cue) => {
+                const cueAction = resolveMagicCueAction(
+                  cue,
+                  messagesMap[cue.sourceMessageId]
+                );
+                return (
                 <Pressable
                   key={cue.id}
                   onPress={() => router.push(`/thread/${cue.sourceThreadId}`)}
@@ -303,35 +310,74 @@ export default function MagicCueHubScreen() {
                     <Text style={[styles.sourceText, { color: theme.textMuted }]}>
                       Source: {cue.sourceSender}
                     </Text>
-                    {cue.copyValue && (
-                      <Pressable
-                        onPress={(e) => {
-                          e.stopPropagation();
-                          void handleCopy(cue.id, cue.copyValue!);
-                        }}
-                        style={[
-                          styles.copyBtn,
-                          { backgroundColor: theme.primaryContainer },
-                        ]}
-                      >
-                        <MaterialIcons
-                          name={copiedId === cue.id ? 'check' : 'content-copy'}
-                          size={13}
-                          color={theme.onPrimaryContainer}
-                        />
-                        <Text
-                          style={[
-                            styles.copyText,
-                            { color: theme.onPrimaryContainer },
-                          ]}
-                        >
-                          {copiedId === cue.id ? 'Copied' : cue.copyValue}
-                        </Text>
-                      </Pressable>
+                    {(cueAction || cue.copyValue) && (
+                      <View style={styles.footerActions}>
+                        {cueAction && (
+                          <Pressable
+                            onPress={(e) => {
+                              e.stopPropagation();
+                              void Linking.openURL(cueAction.url).catch(
+                                () => undefined
+                              );
+                            }}
+                            style={[
+                              styles.copyBtn,
+                              { backgroundColor: theme.primary },
+                            ]}
+                          >
+                            <MaterialIcons
+                              name={
+                                cue.type === 'package'
+                                  ? 'local-shipping'
+                                  : cue.type === 'event'
+                                    ? 'videocam'
+                                    : 'open-in-new'
+                              }
+                              size={13}
+                              color={theme.onPrimary}
+                            />
+                            <Text
+                              style={[
+                                styles.copyText,
+                                { color: theme.onPrimary },
+                              ]}
+                            >
+                              {cueAction.label}
+                            </Text>
+                          </Pressable>
+                        )}
+                        {cue.copyValue && (
+                          <Pressable
+                            onPress={(e) => {
+                              e.stopPropagation();
+                              void handleCopy(cue.id, cue.copyValue!);
+                            }}
+                            style={[
+                              styles.copyBtn,
+                              { backgroundColor: theme.primaryContainer },
+                            ]}
+                          >
+                            <MaterialIcons
+                              name={copiedId === cue.id ? 'check' : 'content-copy'}
+                              size={13}
+                              color={theme.onPrimaryContainer}
+                            />
+                            <Text
+                              style={[
+                                styles.copyText,
+                                { color: theme.onPrimaryContainer },
+                              ]}
+                            >
+                              {copiedId === cue.id ? 'Copied' : cue.copyValue}
+                            </Text>
+                          </Pressable>
+                        )}
+                      </View>
                     )}
                   </View>
                 </Pressable>
-              ))}
+                );
+              })}
             </View>
           );
         })}
@@ -437,7 +483,15 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
+    flexWrap: 'wrap',
+    gap: 8,
     marginTop: 2,
+  },
+  footerActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    flexWrap: 'wrap',
+    gap: 6,
   },
   sourceText: { fontSize: 12 },
   copyBtn: {
