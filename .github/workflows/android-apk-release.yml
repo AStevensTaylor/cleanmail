@@ -34,7 +34,7 @@ jobs:
     name: Build Android Release APK
     runs-on: ubuntu-latest
     env:
-      CCACHE_DIR: ${{ runner.temp }}/ccache
+      CCACHE_DIR: /tmp/cleanmail-ccache
       CCACHE_MAXSIZE: 2G
       CCACHE_BASEDIR: ${{ github.workspace }}
       CCACHE_NOHASHDIR: '1'
@@ -69,7 +69,7 @@ jobs:
       - name: Restore ccache
         uses: actions/cache@v4
         with:
-          path: ${{ runner.temp }}/ccache
+          path: /tmp/cleanmail-ccache
           key: ccache-android-${{ runner.os }}-${{ hashFiles('package-lock.json', 'app.json') }}-${{ github.run_id }}
           restore-keys: |
             ccache-android-${{ runner.os }}-${{ hashFiles('package-lock.json', 'app.json') }}-
